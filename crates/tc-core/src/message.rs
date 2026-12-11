@@ -1,9 +1,10 @@
 //! Agent 内部消息模型与向模型协议的投影。
 
+use serde::{Deserialize, Serialize};
 use tc_ai::{AssistantMessage, ContentBlock, LlmMessage, Role, StopReason, Usage};
 
 /// Agent 内部消息：不与任何厂商协议绑定。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentMessage {
     /// 系统指令。
     System {

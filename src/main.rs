@@ -1,16 +1,19 @@
-//! 流式打印 assistant 文本与 usage。
+//! 流式打印 assistant 文本与 usage，并持久化会话。
 //! 用 --provider 选择配置中的模型，执行 cargo run -- "问题"。
 
 use std::error::Error;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use tc_ai::{Model, OpenAiProvider, Usage};
-use tc_core::{AgentEvent, AgentMessage, AgentOptions, run_agent};
+use tc_ai::{ContentBlock, Model, OpenAiProvider, Usage};
+use tc_core::{AgentEvent, AgentMessage, AgentOptions, run_agent_with_transform};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use toycode::config::{self, Config, Env};
+use toycode::compact;
+use toycode::config::{self, Config, Env, Profile};
+use toycode::context::{self, DEFAULT_RESERVE_TOKENS};
+use toycode::session::{Session, SessionManager};
 use toycode::tools::default_registry;
 use tracing::{error, info, warn};
 
@@ -103,6 +106,72 @@ async fn print_events(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> std::
     Ok(())
 }
 
+fn message_preview(message: &AgentMessage) -> String {
+    match message {
+        AgentMessage::System { text } | AgentMessage::User { text } => text.clone(),
+        AgentMessage::Assistant { content, .. } => content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        AgentMessage::ToolResult { name, content, .. } => format!("{name}: {content}"),
+    }
+}
+
+fn find_previous_summary(session: &Session) -> Option<String> {
+    session
+        .context()
+        .into_iter()
+        .rev()
+        .find_map(|message| compact::summary_text(&message).map(str::to_owned))
+}
+
+async fn handle_command(
+    command: &str,
+    env: &Env,
+    provider: &OpenAiProvider,
+    model: &Model,
+) -> Result<(), Box<dyn Error>> {
+    let mut manager = SessionManager::new(Profile::current(), env);
+    match command {
+        "tree" => {
+            let Some(session) = manager.continue_recent()? else {
+                eprintln!("[tree] no session found");
+                return Ok(());
+            };
+            eprintln!("[tree] leaf: {:?}", session.leaf());
+            for entry in session.entries() {
+                let preview: String = message_preview(&entry.message).chars().take(60).collect();
+                eprintln!("  {} <- {:?} {}", entry.id, entry.parent_id, preview);
+            }
+        }
+        "new" => {
+            manager.create()?;
+            eprintln!("[new] session created: {:?}", manager.current_path());
+        }
+        "compact" => {
+            let Some(mut session) = manager.continue_recent()? else {
+                eprintln!("[compact] no session found");
+                return Ok(());
+            };
+            let previous = find_previous_summary(&session);
+            let summary =
+                compact::compact(provider, model, &session.context(), previous.as_deref()).await?;
+            session.append(AgentMessage::system(format!(
+                "{}{summary}",
+                compact::SUMMARY_PREFIX
+            )));
+            manager.save(&session)?;
+            eprintln!("[compact] summary saved");
+        }
+        _ => return Err(format!("unknown command: /{command}").into()),
+    }
+    Ok(())
+}
+
 async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
     let (provider_id, args_prompt) = parse_args()?;
     let selected = config.resolve(provider_id.as_deref(), env)?;
@@ -128,7 +197,28 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
     }
     eprintln!("[provider] {} ({})", selected.name, selected.id);
 
-    // stdin 后续行作为 steering 消息，在下一次模型调用前插入。
+    let provider =
+        OpenAiProvider::with_timeout(selected.base_url, selected.api_key, selected.timeout);
+    let model = Model::new(selected.model, selected.kind);
+
+    if let Some(command) = prompt.strip_prefix('/') {
+        return handle_command(command.trim(), env, &provider, &model).await;
+    }
+
+    let mut manager = SessionManager::new(Profile::current(), env);
+    let removed = manager.prune(config.session.keep_days)?;
+    if removed > 0 {
+        eprintln!("[session] pruned {removed} expired session(s)");
+    }
+    let mut session = match manager.continue_recent()? {
+        Some(session) => session,
+        None => manager.create()?,
+    };
+    let mut messages = session.context();
+    let before_len = messages.len();
+    messages.push(AgentMessage::user(prompt.clone()));
+    session.append(AgentMessage::user(prompt));
+
     let (steering_tx, steering_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
@@ -137,15 +227,16 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
             }
         }
     });
-    // follow-up 队列由后续 UI 或扩展注入，本里程碑没有 CLI 生产者。
     let (_follow_tx, follow_rx) = mpsc::unbounded_channel::<String>();
 
-    let provider =
-        OpenAiProvider::with_timeout(selected.base_url, selected.api_key, selected.timeout);
-    let model = Model::new(selected.model, selected.kind);
-    let tools = Arc::new(default_registry());
-    let mut messages = vec![AgentMessage::user(prompt)];
+    let previous = find_previous_summary(&session);
+    let summary =
+        Arc::new(RwLock::new(previous.map(|text| {
+            AgentMessage::system(format!("{}{text}", compact::SUMMARY_PREFIX))
+        })));
+    let transform = context::transform_with_summary(summary.clone());
 
+    let tools = Arc::new(default_registry());
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     let signal_task = tokio::spawn(async move {
@@ -156,7 +247,7 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let printer = tokio::spawn(async move { print_events(&mut events_rx).await });
 
-    let result = run_agent(
+    let result = run_agent_with_transform(
         &provider,
         &model,
         &mut messages,
@@ -166,11 +257,34 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
         cancel,
         events_tx,
         AgentOptions::default(),
+        Some(transform),
     )
     .await;
 
     signal_task.abort();
     let print_result = printer.await?;
     result?;
+
+    for message in messages.into_iter().skip(before_len + 1) {
+        session.append(message);
+    }
+
+    let tokens = context::estimate_tokens(&session.context());
+    if context::needs_compaction(tokens, model.context_window, DEFAULT_RESERVE_TOKENS) {
+        let previous_text = find_previous_summary(&session);
+        let generated = compact::compact(
+            &provider,
+            &model,
+            &session.context(),
+            previous_text.as_deref(),
+        )
+        .await?;
+        let stored = format!("{}{generated}", compact::SUMMARY_PREFIX);
+        session.append(AgentMessage::system(stored.clone()));
+        *summary.write().expect("summary lock poisoned") = Some(AgentMessage::system(stored));
+        eprintln!("[compact] auto summary generated");
+    }
+
+    manager.save(&session)?;
     Ok(print_result?)
 }

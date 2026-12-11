@@ -5,7 +5,9 @@ pub mod event;
 pub mod message;
 pub mod tool;
 
-pub use agent_loop::{AgentError, AgentOptions, run_agent};
+pub use agent_loop::{
+    AgentError, AgentOptions, ContextTransform, run_agent, run_agent_with_transform,
+};
 pub use event::{AgentEndReason, AgentEvent};
 pub use message::{AgentMessage, convert_to_llm};
 pub use tc_ai as model;

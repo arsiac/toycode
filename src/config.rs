@@ -13,6 +13,8 @@ const CONFIG_FILE: &str = "config.toml";
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 /// 默认日志保留天数。
 pub const DEFAULT_KEEP_DAYS: usize = 7;
+/// 默认会话保留天数。
+pub const DEFAULT_SESSION_KEEP_DAYS: usize = 7;
 /// 默认请求超时秒数。
 pub const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 300;
 
@@ -94,6 +96,21 @@ impl Default for LoggingConfig {
     }
 }
 
+/// 会话配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// 会话保留天数。
+    pub keep_days: usize,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            keep_days: DEFAULT_SESSION_KEEP_DAYS,
+        }
+    }
+}
+
 /// 完整的运行配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -101,6 +118,8 @@ pub struct Config {
     pub default: Option<String>,
     /// 日志配置。
     pub logging: LoggingConfig,
+    /// 会话配置。
+    pub session: SessionConfig,
     /// provider 配置集合。
     pub providers: BTreeMap<String, ProviderEntry>,
 }
@@ -148,6 +167,9 @@ pub enum ConfigError {
     /// 日志保留天数为零。
     #[error("logging.keep_days must be greater than zero")]
     InvalidKeepDays,
+    /// 会话保留天数为零。
+    #[error("session.keep_days must be greater than zero")]
+    InvalidSessionKeepDays,
     /// 环境变量名为空。
     #[error("api_key_env must not be empty")]
     EmptyApiKeyEnv,
@@ -162,6 +184,8 @@ pub struct Env {
     pub config_dir: Option<PathBuf>,
     /// 系统缓存根目录，由 dirs 解析。
     pub cache_dir: Option<PathBuf>,
+    /// 系统数据根目录，由 dirs 解析。
+    pub data_dir: Option<PathBuf>,
     /// 进程环境变量快照。
     pub vars: HashMap<String, String>,
 }
@@ -173,6 +197,7 @@ impl Env {
             cwd: std::env::current_dir().ok(),
             config_dir: dirs::config_dir(),
             cache_dir: dirs::cache_dir(),
+            data_dir: dirs::data_dir(),
             vars: std::env::vars().collect(),
         }
     }
@@ -207,6 +232,23 @@ pub fn cache_dir(profile: Profile, env: &Env) -> PathBuf {
             .cache_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".cache"))
+            .join(APP_NAME),
+    }
+}
+
+/// 返回应用专属数据目录：开发构建用工作区 `.dev/data`，发布构建用 XDG 数据目录。
+pub fn data_dir(profile: Profile, env: &Env) -> PathBuf {
+    match profile {
+        Profile::Dev => env
+            .cwd
+            .clone()
+            .unwrap_or_default()
+            .join(".dev")
+            .join("data"),
+        Profile::Release => env
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".local/share"))
             .join(APP_NAME),
     }
 }
@@ -254,6 +296,15 @@ pub fn load(profile: Profile, env: &Env) -> Result<Config, ConfigError> {
         if logging.keep_days == 0 {
             return Err(ConfigError::InvalidKeepDays);
         }
+        let session = match raw.session {
+            Some(value) => SessionConfig {
+                keep_days: value.keep_days.unwrap_or(DEFAULT_SESSION_KEEP_DAYS),
+            },
+            None => SessionConfig::default(),
+        };
+        if session.keep_days == 0 {
+            return Err(ConfigError::InvalidSessionKeepDays);
+        }
         let mut providers = BTreeMap::new();
         for (id, entry) in raw.provider {
             if entry.api_key_env.trim().is_empty() {
@@ -280,6 +331,7 @@ pub fn load(profile: Profile, env: &Env) -> Result<Config, ConfigError> {
         return Ok(Config {
             default: raw.default,
             logging,
+            session,
             providers,
         });
     }
@@ -371,12 +423,18 @@ pub fn parse_env_file(text: &str) -> HashMap<String, String> {
 struct RawConfig {
     default: Option<String>,
     logging: Option<RawLogging>,
+    session: Option<RawSession>,
     provider: BTreeMap<String, RawProvider>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawLogging {
     level: Option<String>,
+    keep_days: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSession {
     keep_days: Option<usize>,
 }
 
@@ -569,6 +627,44 @@ api_key_env = "OPENAI_KEY"
 
         let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
         assert!(matches!(error, ConfigError::InvalidKeepDays));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_config_defaults() {
+        let root = temp_dir("session-defaults");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
+
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.session, SessionConfig { keep_days: 7 });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_config_from_file() {
+        let root = temp_dir("session-custom");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("{MULTI}\n[session]\nkeep_days = 3\n");
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.session.keep_days, 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_rejects_zero_keep_days() {
+        let root = temp_dir("session-zero");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("{MULTI}\n[session]\nkeep_days = 0\n");
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+
+        let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
+        assert!(matches!(error, ConfigError::InvalidSessionKeepDays));
         let _ = fs::remove_dir_all(&root);
     }
 

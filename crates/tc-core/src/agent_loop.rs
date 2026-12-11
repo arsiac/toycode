@@ -27,6 +27,9 @@ pub enum AgentError {
     Provider(#[from] tc_ai::Error),
 }
 
+/// 每轮模型调用前的上下文变换：把会话消息投影为模型可见消息。
+pub type ContextTransform = Arc<dyn Fn(&[AgentMessage]) -> Vec<AgentMessage> + Send + Sync>;
+
 /// 循环的可调参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentOptions {
@@ -223,11 +226,31 @@ pub async fn run_agent(
     model: &Model,
     messages: &mut Vec<AgentMessage>,
     tools: Arc<ToolRegistry>,
+    steering: mpsc::UnboundedReceiver<String>,
+    follow_up: mpsc::UnboundedReceiver<String>,
+    cancel: CancellationToken,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    options: AgentOptions,
+) -> Result<(), AgentError> {
+    run_agent_with_transform(
+        provider, model, messages, tools, steering, follow_up, cancel, events, options, None,
+    )
+    .await
+}
+
+/// 运行一次带上下文变换的 Agent 循环。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_with_transform(
+    provider: &dyn Provider,
+    model: &Model,
+    messages: &mut Vec<AgentMessage>,
+    tools: Arc<ToolRegistry>,
     mut steering: mpsc::UnboundedReceiver<String>,
     mut follow_up: mpsc::UnboundedReceiver<String>,
     cancel: CancellationToken,
     events: mpsc::UnboundedSender<AgentEvent>,
     options: AgentOptions,
+    transform: Option<ContextTransform>,
 ) -> Result<(), AgentError> {
     emit(&events, AgentEvent::AgentStart);
     let mut turn = 0;
@@ -244,7 +267,11 @@ pub async fn run_agent(
         }
         emit(&events, AgentEvent::TurnStart { index: turn });
 
-        let llm_messages = convert_to_llm(messages);
+        let context = match &transform {
+            Some(transform) => transform(messages),
+            None => messages.clone(),
+        };
+        let llm_messages = convert_to_llm(&context);
         let specs = tools.specs();
         let request_options = RequestOptions::default();
         let mut stream = Box::pin(provider.stream(
