@@ -109,12 +109,12 @@ pub enum StreamEvent {
     },
     /// 消息级更新，携带停止原因。
     MessageDelta {
-        /// 本次用量。
-        usage: Usage,
+        /// 本次增量用量，无则留空。
+        usage: Option<Usage>,
         /// 停止原因。
         stop_reason: Option<StopReason>,
     },
-    /// 最终 usage（通常来自流末尾独立的 usage chunk）。
+    /// 最终用量，来自流末尾独立 chunk，优先级高于增量。
     Usage(Usage),
     /// 消息结束。
     MessageStop,

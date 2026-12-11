@@ -443,7 +443,7 @@ fn handle_chunk(chunk: ChatChunk, state: &mut ParseState) -> Vec<StreamEvent> {
             };
             close_blocks(state, &mut out);
             out.push(StreamEvent::MessageDelta {
-                usage: Usage::default(),
+                usage: None,
                 stop_reason: Some(stop_reason),
             });
         }

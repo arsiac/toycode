@@ -7,6 +7,8 @@ pub mod openai;
 pub mod provider;
 
 pub use error::{Error, Result};
-pub use message::{AssistantMessage, ContentBlock, LlmMessage, Role, StopReason, ToolSpec, Usage};
+pub use message::{
+    AssistantMessage, ContentBlock, LlmMessage, Role, StopReason, TokenPrices, ToolSpec, Usage,
+};
 pub use openai::OpenAiProvider;
 pub use provider::{ContentDelta, EventStream, Model, Provider, RequestOptions, StreamEvent};

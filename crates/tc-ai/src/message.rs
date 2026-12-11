@@ -55,6 +55,19 @@ pub enum StopReason {
     Aborted,
 }
 
+/// 每百万 token 的美元价格，由调用方提供。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenPrices {
+    /// 输入价格。
+    pub input: f64,
+    /// 输出价格。
+    pub output: f64,
+    /// 缓存读取价格。
+    pub cache_read: f64,
+    /// 缓存写入价格。
+    pub cache_write: f64,
+}
+
 /// 单次请求的 token 用量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Usage {
@@ -85,6 +98,15 @@ impl Usage {
     pub fn total(&self) -> u64 {
         self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
     }
+
+    /// 按价格表计算美元成本。
+    pub fn cost_usd(&self, prices: &TokenPrices) -> f64 {
+        (self.input_tokens as f64 * prices.input
+            + self.output_tokens as f64 * prices.output
+            + self.cache_read_tokens as f64 * prices.cache_read
+            + self.cache_write_tokens as f64 * prices.cache_write)
+            / 1_000_000.0
+    }
 }
 
 /// 一次 assistant 响应的聚合结果（由 StreamEvent 归并得到）。
@@ -96,6 +118,13 @@ pub struct AssistantMessage {
     pub usage: Usage,
     /// 停止原因。
     pub stop_reason: StopReason,
+}
+
+impl AssistantMessage {
+    /// 按价格表计算本次响应的美元成本。
+    pub fn cost_usd(&self, prices: &TokenPrices) -> f64 {
+        self.usage.cost_usd(prices)
+    }
 }
 
 /// 消息角色。
@@ -162,4 +191,32 @@ pub struct ToolSpec {
     pub description: String,
     /// 参数的 JSON Schema。
     pub parameters: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_costs_by_category() {
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 500_000,
+            cache_read_tokens: 200_000,
+            cache_write_tokens: 100_000,
+        };
+        let prices = TokenPrices {
+            input: 2.0,
+            output: 8.0,
+            cache_read: 0.5,
+            cache_write: 4.0,
+        };
+        let cost = usage.cost_usd(&prices);
+        assert!((cost - 6.5).abs() < 1e-9);
+        let assistant = AssistantMessage {
+            usage,
+            ..AssistantMessage::default()
+        };
+        assert!((assistant.cost_usd(&prices) - cost).abs() < 1e-9);
+    }
 }

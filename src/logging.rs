@@ -1,7 +1,7 @@
 //! 日志：写入 XDG 缓存目录，按天轮转并保留配置的天数。
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use tracing::subscriber::set_global_default;
@@ -36,15 +36,19 @@ fn build_filter(level: &str) -> Result<EnvFilter, ParseError> {
     EnvFilter::try_new(level)
 }
 
+fn build_appender(dir: &Path, keep_days: usize) -> Result<RollingFileAppender, LoggingError> {
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .max_log_files(keep_days)
+        .build(dir.join(LOG_FILE))
+        .map_err(|error| io::Error::other(error.to_string()).into())
+}
+
 /// 初始化全局 tracing 订阅者，返回的 guard 需保持存活以刷新日志。
 pub fn init(env: &Env, logging: &LoggingConfig) -> Result<WorkerGuard, LoggingError> {
     let dir: PathBuf = cache_dir(Profile::current(), env).join(LOG_DIR);
     std::fs::create_dir_all(dir.join(LOG_FILE))?;
-    let appender = RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .max_log_files(logging.keep_days)
-        .build(dir.join(LOG_FILE))
-        .map_err(|error| io::Error::other(error.to_string()))?;
+    let appender = build_appender(&dir, logging.keep_days)?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = build_filter(&logging.level)?;
     let subscriber = tracing_subscriber::registry()
@@ -81,6 +85,32 @@ mod tests {
         let guard = init(&env, &config).expect("init ok");
         assert!(root.join(".dev/cache/logs/toycode.log").is_dir());
         drop(guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prunes_logs_beyond_keep_days() {
+        let root = std::env::temp_dir().join(format!("toycode-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(".dev/cache/logs");
+        let log_dir = dir.join(LOG_FILE);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        for day in 1..=7 {
+            std::fs::write(log_dir.join(format!("2020-01-{day:02}")), b"old").unwrap();
+        }
+
+        let _appender = build_appender(&dir, 3).expect("appender ok");
+
+        let remaining: Vec<_> = std::fs::read_dir(&log_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .collect();
+        assert!(
+            remaining.len() <= 3,
+            "expected at most 3 files after pruning, got {}",
+            remaining.len()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

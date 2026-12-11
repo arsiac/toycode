@@ -1,4 +1,12 @@
-//! 有状态 Agent 与工具调用循环。
-//! 当前提供模型类型的统一重导出。
+//! 有状态 Agent、工具调用循环与事件流。
 
+pub mod agent_loop;
+pub mod event;
+pub mod message;
+pub mod tool;
+
+pub use agent_loop::{AgentError, AgentOptions, run_agent};
+pub use event::{AgentEndReason, AgentEvent};
+pub use message::{AgentMessage, convert_to_llm};
 pub use tc_ai as model;
+pub use tool::{AgentTool, ExecutionMode, ToolCall, ToolRegistry, ToolResult};
