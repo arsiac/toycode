@@ -1,0 +1,17 @@
+[package]
+name = "tc-ai"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-stream.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true

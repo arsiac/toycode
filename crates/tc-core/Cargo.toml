@@ -1,0 +1,13 @@
+[package]
+name = "tc-core"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tc-ai.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true

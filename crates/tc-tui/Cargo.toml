@@ -1,0 +1,10 @@
+[package]
+name = "tc-tui"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tc-core.workspace = true

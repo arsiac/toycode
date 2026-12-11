@@ -1,0 +1,12 @@
+//! 统一多 Provider 流式 LLM API：强类型消息、usage/cost、协议适配。
+//! 包含消息类型、Provider trait 与 OpenAI 兼容流式实现。
+
+pub mod error;
+pub mod message;
+pub mod openai;
+pub mod provider;
+
+pub use error::{Error, Result};
+pub use message::{AssistantMessage, ContentBlock, LlmMessage, Role, StopReason, ToolSpec, Usage};
+pub use openai::OpenAiProvider;
+pub use provider::{ContentDelta, EventStream, Model, Provider, RequestOptions, StreamEvent};
