@@ -13,9 +13,11 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::info;
 
 use crate::{
-    AgentEndReason, AgentEvent, AgentMessage, ExecutionMode, ToolCall, ToolRegistry, ToolResult,
+    AgentEndReason, AgentEvent, AgentMessage, AgentTool, ExecutionMode, ExtensionRegistry,
+    HookContext, HookDecision, HookEvent, ToolCall, ToolRegistry, ToolResult, ToolUpdate,
     convert_to_llm,
 };
 
@@ -128,9 +130,54 @@ fn extract_calls(content: &[ContentBlock]) -> Vec<ToolCall> {
         .collect()
 }
 
+/// 执行单条工具调用：上报进度、应用结果钩子并发出终态事件。
+async fn execute_one(
+    extensions: &ExtensionRegistry,
+    tool: &Arc<dyn AgentTool>,
+    call: &ToolCall,
+    cancel: &CancellationToken,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+) -> ToolResult {
+    let update_events = events.clone();
+    let update_id = call.id.clone();
+    let update_name = call.name.clone();
+    let on_update = Box::new(move |update: ToolUpdate| {
+        emit(
+            &update_events,
+            AgentEvent::ToolExecutionUpdate {
+                id: update_id.clone(),
+                name: update_name.clone(),
+                output: update.text,
+            },
+        );
+    }) as Box<dyn Fn(ToolUpdate) + Send + Sync>;
+
+    let mut result = tool
+        .execute_with_updates(&call.id, call.arguments.clone(), cancel.clone(), Some(on_update))
+        .await;
+
+    let mut hook_context = HookContext::new(HookEvent::ToolResult);
+    hook_context.tool_call = Some(call.clone());
+    hook_context.tool_result = Some(result.clone());
+    let _ = extensions.run_hooks(HookEvent::ToolResult, &mut hook_context);
+    if let Some(modified) = hook_context.tool_result {
+        result = modified;
+    }
+
+    emit(
+        events,
+        AgentEvent::ToolExecutionEnd {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            result: result.clone(),
+        },
+    );
+    result
+}
+
 /// 执行一批工具调用：并发任务真正并行，结果按原调用顺序回灌。
 async fn execute_batch(
-    tools: &Arc<ToolRegistry>,
+    extensions: Arc<ExtensionRegistry>,
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
     events: &mpsc::UnboundedSender<AgentEvent>,
@@ -138,17 +185,18 @@ async fn execute_batch(
     let mut results: Vec<(usize, ToolResult)> = Vec::with_capacity(calls.len());
     let mut pending: Vec<(usize, JoinHandle<ToolResult>)> = Vec::new();
 
-    for (index, call) in calls.into_iter().enumerate() {
-        let Some(tool) = tools.get(&call.name).cloned() else {
+    for (index, mut call) in calls.into_iter().enumerate() {
+        emit(
+            events,
+            AgentEvent::ToolExecutionStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            },
+        );
+
+        let Some(tool) = extensions.tools().get(&call.name).cloned() else {
             let result = ToolResult::error(format!("unknown tool: {}", call.name));
-            emit(
-                events,
-                AgentEvent::ToolExecutionStart {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                },
-            );
             emit(
                 events,
                 AgentEvent::ToolExecutionEnd {
@@ -161,23 +209,12 @@ async fn execute_batch(
             continue;
         };
 
-        emit(
-            events,
-            AgentEvent::ToolExecutionStart {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                arguments: call.arguments.clone(),
-            },
-        );
-
-        if tool.execution_mode() == ExecutionMode::Sequential {
-            for (pending_index, handle) in pending.drain(..) {
-                let result = handle
-                    .await
-                    .unwrap_or_else(|_| ToolResult::error("tool task failed"));
-                results.push((pending_index, result));
-            }
-            let result = tool.execute(&call.id, call.arguments, cancel.clone()).await;
+        if extensions
+            .active_tool_names()
+            .is_some_and(|active| !active.contains(&call.name))
+        {
+            info!(tool = %call.name, id = %call.id, "tool call rejected: not active");
+            let result = ToolResult::error(format!("tool not active: {}", call.name));
             emit(
                 events,
                 AgentEvent::ToolExecutionEnd {
@@ -187,22 +224,53 @@ async fn execute_batch(
                 },
             );
             results.push((index, result));
+            continue;
+        }
+
+        let mut hook_context = HookContext::new(HookEvent::ToolCall);
+        hook_context.tool_call = Some(call.clone());
+        let errors = extensions.run_hooks(HookEvent::ToolCall, &mut hook_context);
+        let blocked = errors.into_iter().next().or_else(|| match &hook_context.decision {
+            HookDecision::Block(reason) => Some(reason.clone()),
+            HookDecision::Continue => None,
+        });
+        if let Some(reason) = blocked {
+            info!(tool = %call.name, id = %call.id, reason = %reason, "tool call blocked by hook");
+            let result = ToolResult::error(reason);
+            emit(
+                events,
+                AgentEvent::ToolExecutionEnd {
+                    id: call.id,
+                    name: call.name,
+                    result: result.clone(),
+                },
+            );
+            results.push((index, result));
+            continue;
+        }
+        // 工具名以查表结果为准，钩子只接受参数改写。
+        if let Some(modified) = hook_context.tool_call {
+            call.arguments = modified.arguments;
+        }
+
+        if tool.execution_mode() == ExecutionMode::Sequential {
+            for (pending_index, handle) in pending.drain(..) {
+                let result = handle
+                    .await
+                    .unwrap_or_else(|_| ToolResult::error("tool task failed"));
+                results.push((pending_index, result));
+            }
+            let result = execute_one(&extensions, &tool, &call, cancel, events).await;
+            results.push((index, result));
         } else {
+            let task_extensions = Arc::clone(&extensions);
             let task_events = events.clone();
             let task_cancel = cancel.clone();
-            let task_id = call.id.clone();
-            let task_name = call.name.clone();
+            let task_call = call.clone();
+            let task_tool = Arc::clone(&tool);
             let handle = tokio::spawn(async move {
-                let result = tool.execute(&task_id, call.arguments, task_cancel).await;
-                emit(
-                    &task_events,
-                    AgentEvent::ToolExecutionEnd {
-                        id: task_id,
-                        name: task_name,
-                        result: result.clone(),
-                    },
-                );
-                result
+                execute_one(&task_extensions, &task_tool, &task_call, &task_cancel, &task_events)
+                    .await
             });
             pending.push((index, handle));
         }
@@ -245,6 +313,36 @@ pub async fn run_agent_with_transform(
     model: &Model,
     messages: &mut Vec<AgentMessage>,
     tools: Arc<ToolRegistry>,
+    steering: mpsc::UnboundedReceiver<String>,
+    follow_up: mpsc::UnboundedReceiver<String>,
+    cancel: CancellationToken,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    options: AgentOptions,
+    transform: Option<ContextTransform>,
+) -> Result<(), AgentError> {
+    let extensions = Arc::new(ExtensionRegistry::with_tools((*tools).clone()));
+    run_agent_with_extensions(
+        provider,
+        model,
+        messages,
+        extensions,
+        steering,
+        follow_up,
+        cancel,
+        events,
+        options,
+        transform,
+    )
+    .await
+}
+
+/// 运行一次带扩展的 Agent 循环。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_with_extensions(
+    provider: &dyn Provider,
+    model: &Model,
+    messages: &mut Vec<AgentMessage>,
+    extensions: Arc<ExtensionRegistry>,
     mut steering: mpsc::UnboundedReceiver<String>,
     mut follow_up: mpsc::UnboundedReceiver<String>,
     cancel: CancellationToken,
@@ -253,6 +351,8 @@ pub async fn run_agent_with_transform(
     transform: Option<ContextTransform>,
 ) -> Result<(), AgentError> {
     emit(&events, AgentEvent::AgentStart);
+    let mut hook_context = HookContext::new(HookEvent::AgentStart);
+    let _ = extensions.run_hooks(HookEvent::AgentStart, &mut hook_context);
     let mut turn = 0;
     let mut truncation_retries = 0;
     let mut reason = AgentEndReason::Completed;
@@ -266,13 +366,36 @@ pub async fn run_agent_with_transform(
             messages.push(AgentMessage::user(text));
         }
         emit(&events, AgentEvent::TurnStart { index: turn });
+        let mut hook_context = HookContext::new(HookEvent::TurnStart);
+        let _ = extensions.run_hooks(HookEvent::TurnStart, &mut hook_context);
 
-        let context = match &transform {
+        let mut context = match &transform {
             Some(transform) => transform(messages),
             None => messages.clone(),
         };
+        let mut hook_context = HookContext::new(HookEvent::Context);
+        hook_context.messages = context.clone();
+        let _ = extensions.run_hooks(HookEvent::Context, &mut hook_context);
+        context = hook_context.messages;
+
+        let mut hook_context = HookContext::new(HookEvent::BeforeProviderRequest);
+        hook_context.messages = context.clone();
+        let _ = extensions.run_hooks(HookEvent::BeforeProviderRequest, &mut hook_context);
+        context = hook_context.messages;
+        if !hook_context.system_prompt.is_empty() {
+            context.insert(0, AgentMessage::system(hook_context.system_prompt));
+        }
+
         let llm_messages = convert_to_llm(&context);
-        let specs = tools.specs();
+        let specs = match extensions.active_tool_names() {
+            Some(active) => extensions
+                .tools()
+                .specs()
+                .into_iter()
+                .filter(|spec| active.contains(&spec.name))
+                .collect(),
+            None => extensions.tools().specs(),
+        };
         let request_options = RequestOptions::default();
         let mut stream = Box::pin(provider.stream(
             model,
@@ -434,7 +557,7 @@ pub async fn run_agent_with_transform(
         }
         truncation_retries = 0;
 
-        let results = execute_batch(&tools, calls, &cancel, &events).await;
+        let results = execute_batch(Arc::clone(&extensions), calls, &cancel, &events).await;
         for (call, result) in extract_calls(&assistant.content).into_iter().zip(results) {
             messages.push(AgentMessage::tool_result(
                 call.id,
@@ -455,6 +578,8 @@ pub async fn run_agent_with_transform(
     }
 
     emit(&events, AgentEvent::AgentEnd { reason });
+    let mut hook_context = HookContext::new(HookEvent::AgentEnd);
+    let _ = extensions.run_hooks(HookEvent::AgentEnd, &mut hook_context);
     emit(&events, AgentEvent::AgentBeforeSettle);
     emit(&events, AgentEvent::AgentSettled);
     Ok(())

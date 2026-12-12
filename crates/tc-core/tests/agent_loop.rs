@@ -12,8 +12,9 @@ use tc_ai::{
     StopReason, StreamEvent, ToolSpec, Usage,
 };
 use tc_core::{
-    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentTool, ExecutionMode, ToolRegistry,
-    ToolResult, run_agent,
+    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentTool, ExecutionMode, Extension,
+    ExtensionApi, ExtensionRegistry, HookEvent, Semantics, ToolRegistry, ToolResult, run_agent,
+    run_agent_with_extensions,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -534,6 +535,138 @@ async fn final_usage_event_is_authoritative() {
         _ => None,
     });
     assert_eq!(event_usage, Some(expected));
+    drop(_steering_tx);
+    drop(_follow_tx);
+}
+
+struct BlockEchoExtension;
+
+impl Extension for BlockEchoExtension {
+    fn name(&self) -> &str {
+        "block-echo"
+    }
+
+    fn register(&self, api: &mut ExtensionApi) {
+        api.add_hook(HookEvent::ToolCall, Semantics::Gate, Arc::new(|context| {
+            if context
+                .tool_call
+                .as_ref()
+                .is_some_and(|call| call.name == "echo")
+            {
+                return Err("echo denied".to_owned());
+            }
+            Ok(())
+        }));
+    }
+}
+
+#[tokio::test]
+async fn extension_gate_blocks_tool_execution() {
+    let turns = vec![
+        assistant_turn(tool_call(0, "c1", "echo", json!({})), StopReason::ToolUse),
+        text_turn("done"),
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(FakeTool {
+        name: "echo",
+        mode: ExecutionMode::Parallel,
+        delay: Duration::ZERO,
+        calls: calls.clone(),
+    }));
+    let mut extensions = ExtensionRegistry::with_tools(tools);
+    extensions.load(&BlockEchoExtension);
+
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+    let provider = FakeProvider::new(turns);
+
+    run_agent_with_extensions(
+        &provider,
+        &Model::new("fake", "fake"),
+        &mut messages,
+        Arc::new(extensions),
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut events = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        events.push(event);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolExecutionEnd { result, .. }
+            if result.is_error && result.content.contains("echo denied")
+    )));
+    assert_eq!(end_reason(&events), Some(AgentEndReason::Completed));
+    drop(_steering_tx);
+    drop(_follow_tx);
+}
+
+struct NoticeExtension;
+
+impl Extension for NoticeExtension {
+    fn name(&self) -> &str {
+        "notice"
+    }
+
+    fn register(&self, api: &mut ExtensionApi) {
+        api.add_hook(
+            HookEvent::BeforeProviderRequest,
+            Semantics::Notification,
+            Arc::new(|context| {
+                context.system_prompt = "NOTICE FROM EXTENSION".to_owned();
+                Ok(())
+            }),
+        );
+    }
+}
+
+#[tokio::test]
+async fn extension_injects_system_prompt() {
+    let provider = FakeProvider::new(vec![text_turn("done")]);
+    let mut extensions = ExtensionRegistry::new();
+    extensions.load(&NoticeExtension);
+
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+
+    run_agent_with_extensions(
+        &provider,
+        &Model::new("fake", "fake"),
+        &mut messages,
+        Arc::new(extensions),
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let seen = provider.seen.lock().unwrap();
+    let first = seen.first().expect("provider was called");
+    assert!(first.iter().any(|message| {
+        message.role == Role::System
+            && message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Text { text } if text.contains("NOTICE FROM EXTENSION")
+            ))
+    }));
     drop(_steering_tx);
     drop(_follow_tx);
 }

@@ -5,6 +5,7 @@ use tc_ai::{ContentDelta, Error, LlmMessage, Model, Provider, RequestOptions, St
 use tc_core::{AgentMessage, convert_to_llm};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+use tracing::debug;
 
 /// 压缩摘要在会话中的文本前缀。
 pub const SUMMARY_PREFIX: &str = "[compaction] ";
@@ -46,6 +47,12 @@ pub async fn compact(
     messages: &[AgentMessage],
     previous: Option<&str>,
 ) -> Result<String, CompactError> {
+    debug!(
+        model = %model.id,
+        messages = messages.len(),
+        update = previous.is_some(),
+        "compaction started"
+    );
     let instruction_text = match previous {
         Some(old) => format!(
             "{SUMMARIZATION_UPDATE_PROMPT}\n\n<previous-summary>\n{old}\n</previous-summary>"
@@ -78,6 +85,7 @@ pub async fn compact(
             summary.push_str(&text);
         }
     }
+    debug!(chars = summary.chars().count(), "compaction summary generated");
     Ok(summary)
 }
 

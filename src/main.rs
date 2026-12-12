@@ -6,17 +6,18 @@ use std::io::Write;
 use std::sync::{Arc, RwLock};
 
 use tc_ai::{ContentBlock, Model, OpenAiProvider, Usage};
-use tc_core::{AgentEvent, AgentMessage, AgentOptions, run_agent_with_transform};
+use tc_core::{AgentEvent, AgentMessage, AgentOptions, ExtensionRegistry, run_agent_with_extensions};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use toycode::compact;
 use toycode::config::{self, Config, Env, Profile};
 use toycode::context::{self, DEFAULT_RESERVE_TOKENS};
+use toycode::extensions::{PathGuardExtension, PlanModeExtension};
 use toycode::instructions;
 use toycode::session::{Session, SessionManager};
 use toycode::tools::default_registry;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[tokio::main]
 async fn main() {
@@ -43,20 +44,22 @@ async fn execute() -> Result<(), Box<dyn Error>> {
     result
 }
 
-fn parse_args() -> Result<(Option<String>, String), Box<dyn Error>> {
+fn parse_args() -> Result<(Option<String>, bool, String), Box<dyn Error>> {
     let mut provider = None;
+    let mut plan = false;
     let mut prompt = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-p" | "--provider" => provider = Some(args.next().ok_or("--provider requires an id")?),
+            "--plan" => plan = true,
             _ if arg.starts_with("--provider=") => {
                 provider = Some(arg.trim_start_matches("--provider=").to_owned());
             }
             _ => prompt.push(arg),
         }
     }
-    Ok((provider, prompt.join(" ")))
+    Ok((provider, plan, prompt.join(" ")))
 }
 
 async fn print_events(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> std::io::Result<()> {
@@ -174,7 +177,7 @@ async fn handle_command(
 }
 
 async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
-    let (provider_id, args_prompt) = parse_args()?;
+    let (provider_id, plan, args_prompt) = parse_args()?;
     let selected = config.resolve(provider_id.as_deref(), env)?;
     info!(
         provider = %selected.id,
@@ -208,15 +211,24 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
 
     let mut manager = SessionManager::new(Profile::current(), env);
     let removed = manager.prune(config.session.keep_days)?;
+    debug!(removed, keep_days = config.session.keep_days, "session prune finished");
     if removed > 0 {
         eprintln!("[session] pruned {removed} expired session(s)");
     }
     let mut session = match manager.continue_recent()? {
-        Some(session) => session,
-        None => manager.create()?,
+        Some(session) => {
+            debug!(path = ?manager.current_path(), "session resumed");
+            session
+        }
+        None => {
+            let created = manager.create()?;
+            debug!(path = ?manager.current_path(), "session created");
+            created
+        }
     };
     let mut messages = session.context();
     let before_len = messages.len();
+    debug!(entries = before_len, "session history loaded");
     messages.push(AgentMessage::user(prompt.clone()));
     session.append(AgentMessage::user(prompt));
 
@@ -240,7 +252,16 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
     let instruction_tokens = context::estimate_tokens(&layers);
     let transform = context::transform_with_layers(summary.clone(), layers);
 
-    let tools = Arc::new(default_registry());
+    let mut extensions = ExtensionRegistry::with_tools(default_registry());
+    extensions.load(&PathGuardExtension);
+    extensions.load(&PlanModeExtension::new());
+    if plan {
+        extensions.run_command("plan", "");
+    }
+    for name in extensions.names() {
+        info!(extension = %name, "extension loaded");
+    }
+    let extensions = Arc::new(extensions);
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();
     let signal_task = tokio::spawn(async move {
@@ -251,11 +272,21 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let printer = tokio::spawn(async move { print_events(&mut events_rx).await });
 
-    let result = run_agent_with_transform(
+    debug!(
+        model = %model.id,
+        provider = %model.provider,
+        context_window = model.context_window,
+        max_output_tokens = model.max_output_tokens,
+        history = before_len,
+        instruction_tokens,
+        active_tools = ?extensions.active_tool_names(),
+        "agent run starting"
+    );
+    let result = run_agent_with_extensions(
         &provider,
         &model,
         &mut messages,
-        tools,
+        extensions,
         steering_rx,
         follow_rx,
         cancel,
@@ -274,6 +305,14 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
     }
 
     let tokens = context::estimate_tokens(&session.context()) + instruction_tokens;
+    let threshold = (model.context_window as u64).saturating_sub(DEFAULT_RESERVE_TOKENS);
+    debug!(
+        tokens,
+        threshold,
+        reserve = DEFAULT_RESERVE_TOKENS,
+        context_window = model.context_window,
+        "compaction check"
+    );
     if context::needs_compaction(tokens, model.context_window, DEFAULT_RESERVE_TOKENS) {
         let previous_text = find_previous_summary(&session);
         let generated = compact::compact(

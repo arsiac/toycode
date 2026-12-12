@@ -18,6 +18,30 @@ pub enum ExecutionMode {
     Sequential,
 }
 
+/// 工具执行进度更新。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolUpdate {
+    /// 进度文本。
+    pub text: String,
+}
+
+impl ToolUpdate {
+    /// 构造进度更新。
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into() }
+    }
+}
+
+/// 工具审批级别，仅作定义留存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Approval {
+    /// 无需审批。
+    #[default]
+    None,
+    /// 执行前需审批。
+    Required,
+}
+
 /// 工具执行结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolResult {
@@ -60,6 +84,45 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+/// 面向模型的完整工具定义。
+#[async_trait]
+pub trait ToolDefinition: Send + Sync {
+    /// 工具名称。
+    fn name(&self) -> &str;
+    /// 展示名称。
+    fn label(&self) -> &str {
+        self.name()
+    }
+    /// 工具说明。
+    fn description(&self) -> &str;
+    /// 参数的 JSON Schema。
+    fn parameters(&self) -> &Value;
+    /// 审批级别。
+    fn approval(&self) -> Approval {
+        Approval::None
+    }
+    /// 执行模式。
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Parallel
+    }
+    /// 渲染调用展示。
+    fn render_call(&self, call: &ToolCall) -> String {
+        format!("{}({})", call.name, call.arguments)
+    }
+    /// 渲染结果展示。
+    fn render_result(&self, result: &ToolResult) -> String {
+        result.content.clone()
+    }
+    /// 执行工具，可上报进度并取消。
+    async fn execute(
+        &self,
+        id: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult;
+}
+
 /// Agent 运行时需要的瘦工具接口。
 #[async_trait]
 pub trait AgentTool: Send + Sync {
@@ -75,10 +138,21 @@ pub trait AgentTool: Send + Sync {
     }
     /// 执行工具，可被取消。
     async fn execute(&self, id: &str, arguments: Value, cancel: CancellationToken) -> ToolResult;
+
+    /// 带进度上报的执行，默认委托给 execute。
+    async fn execute_with_updates(
+        &self,
+        id: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
+        self.execute(id, arguments, cancel).await
+    }
 }
 
 /// 工具注册表，按名称索引。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn AgentTool>>,
 }
@@ -109,5 +183,49 @@ impl ToolRegistry {
                 parameters: tool.parameters().clone(),
             })
             .collect()
+    }
+}
+
+/// 把完整工具定义投影为运行时瘦接口。
+pub fn wrap_tool_definition(definition: Arc<dyn ToolDefinition>) -> Arc<dyn AgentTool> {
+    Arc::new(WrappedTool { definition })
+}
+
+struct WrappedTool {
+    definition: Arc<dyn ToolDefinition>,
+}
+
+#[async_trait]
+impl AgentTool for WrappedTool {
+    fn name(&self) -> &str {
+        self.definition.name()
+    }
+
+    fn description(&self) -> &str {
+        self.definition.description()
+    }
+
+    fn parameters(&self) -> &Value {
+        self.definition.parameters()
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        self.definition.execution_mode()
+    }
+
+    async fn execute(&self, id: &str, arguments: Value, cancel: CancellationToken) -> ToolResult {
+        self.definition.execute(id, arguments, cancel, None).await
+    }
+
+    async fn execute_with_updates(
+        &self,
+        id: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
+        self.definition
+            .execute(id, arguments, cancel, on_update)
+            .await
     }
 }

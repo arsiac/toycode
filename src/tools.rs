@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
-use tc_core::{AgentTool, ExecutionMode, ToolResult};
+use tc_core::{ExecutionMode, ToolDefinition, ToolResult, ToolUpdate, wrap_tool_definition};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -40,7 +40,7 @@ struct ReadArgs {
 pub struct ReadTool;
 
 #[async_trait]
-impl AgentTool for ReadTool {
+impl ToolDefinition for ReadTool {
     fn name(&self) -> &str {
         "read"
     }
@@ -55,7 +55,7 @@ impl AgentTool for ReadTool {
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken) -> ToolResult {
+    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
         let args: ReadArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
@@ -84,7 +84,7 @@ struct WriteArgs {
 pub struct WriteTool;
 
 #[async_trait]
-impl AgentTool for WriteTool {
+impl ToolDefinition for WriteTool {
     fn name(&self) -> &str {
         "write"
     }
@@ -99,7 +99,7 @@ impl AgentTool for WriteTool {
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken) -> ToolResult {
+    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
         let args: WriteArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
@@ -133,7 +133,7 @@ struct EditArgs {
 pub struct EditTool;
 
 #[async_trait]
-impl AgentTool for EditTool {
+impl ToolDefinition for EditTool {
     fn name(&self) -> &str {
         "edit"
     }
@@ -148,7 +148,7 @@ impl AgentTool for EditTool {
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken) -> ToolResult {
+    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
         let args: EditArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
@@ -190,7 +190,7 @@ struct BashArgs {
 pub struct BashTool;
 
 #[async_trait]
-impl AgentTool for BashTool {
+impl ToolDefinition for BashTool {
     fn name(&self) -> &str {
         "bash"
     }
@@ -209,7 +209,7 @@ impl AgentTool for BashTool {
         ExecutionMode::Sequential
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, cancel: CancellationToken) -> ToolResult {
+    async fn execute(&self, _id: &str, arguments: Value, cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
         let args: BashArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
@@ -255,13 +255,22 @@ impl AgentTool for BashTool {
     }
 }
 
-/// 创建默认工具注册表。
+/// 返回默认工具的完整定义。
+pub fn default_definitions() -> Vec<std::sync::Arc<dyn ToolDefinition>> {
+    vec![
+        std::sync::Arc::new(ReadTool),
+        std::sync::Arc::new(WriteTool),
+        std::sync::Arc::new(EditTool),
+        std::sync::Arc::new(BashTool),
+    ]
+}
+
+/// 创建默认工具注册表，由完整定义投影得到。
 pub fn default_registry() -> tc_core::ToolRegistry {
     let mut registry = tc_core::ToolRegistry::new();
-    registry.register(std::sync::Arc::new(ReadTool));
-    registry.register(std::sync::Arc::new(WriteTool));
-    registry.register(std::sync::Arc::new(EditTool));
-    registry.register(std::sync::Arc::new(BashTool));
+    for definition in default_definitions() {
+        registry.register(wrap_tool_definition(definition));
+    }
     registry
 }
 
@@ -287,12 +296,13 @@ mod tests {
                 "w",
                 args(json!({"path": path, "content": "hello world"})),
                 cancel.clone(),
+                None,
             )
             .await;
         assert!(!written.is_error);
 
         let read = ReadTool
-            .execute("r", args(json!({"path": path})), cancel.clone())
+            .execute("r", args(json!({"path": path})), cancel.clone(), None)
             .await;
         assert_eq!(read.content, "hello world");
 
@@ -301,12 +311,13 @@ mod tests {
                 "e",
                 args(json!({"path": path, "old_text": "world", "new_text": "rust"})),
                 cancel.clone(),
+                None,
             )
             .await;
         assert!(!edited.is_error);
 
         let read = ReadTool
-            .execute("r2", args(json!({"path": path})), cancel)
+            .execute("r2", args(json!({"path": path})), cancel, None)
             .await;
         assert_eq!(read.content, "hello rust");
         let _ = std::fs::remove_dir_all(&root);
@@ -326,6 +337,7 @@ mod tests {
                 "e1",
                 args(json!({"path": path, "old_text": "three", "new_text": "x"})),
                 cancel.clone(),
+                None,
             )
             .await;
         assert!(missing.is_error);
@@ -335,6 +347,7 @@ mod tests {
                 "e2",
                 args(json!({"path": path, "old_text": "two", "new_text": "x"})),
                 cancel,
+                None,
             )
             .await;
         assert!(ambiguous.is_error);
@@ -350,12 +363,13 @@ mod tests {
                 "b1",
                 args(json!({"command": "printf hello"})),
                 cancel.clone(),
+                None,
             )
             .await;
         assert_eq!(ok.content, "hello");
 
         let failed = BashTool
-            .execute("b2", args(json!({"command": "exit 3"})), cancel)
+            .execute("b2", args(json!({"command": "exit 3"})), cancel, None)
             .await;
         assert!(failed.is_error);
     }
@@ -369,7 +383,7 @@ mod tests {
             task_cancel.cancel();
         });
         let result = BashTool
-            .execute("b", args(json!({"command": "sleep 5"})), cancel)
+            .execute("b", args(json!({"command": "sleep 5"})), cancel, None)
             .await;
         assert!(result.is_error);
         assert!(result.content.contains("cancelled"));

@@ -2,13 +2,22 @@
 
 pub mod agent_loop;
 pub mod event;
+pub mod extension;
 pub mod message;
 pub mod tool;
 
 pub use agent_loop::{
-    AgentError, AgentOptions, ContextTransform, run_agent, run_agent_with_transform,
+    AgentError, AgentOptions, ContextTransform, run_agent, run_agent_with_extensions,
+    run_agent_with_transform,
 };
 pub use event::{AgentEndReason, AgentEvent};
+pub use extension::{
+    CommandContext, CommandHandler, Extension, ExtensionApi, ExtensionRegistry, HookChain,
+    HookContext, HookDecision, HookEvent, HookHandler, Semantics,
+};
 pub use message::{AgentMessage, convert_to_llm};
 pub use tc_ai as model;
-pub use tool::{AgentTool, ExecutionMode, ToolCall, ToolRegistry, ToolResult};
+pub use tool::{
+    AgentTool, Approval, ExecutionMode, ToolCall, ToolDefinition, ToolRegistry, ToolResult,
+    ToolUpdate, wrap_tool_definition,
+};
