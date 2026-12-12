@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use toycode::compact;
 use toycode::config::{self, Config, Env, Profile};
 use toycode::context::{self, DEFAULT_RESERVE_TOKENS};
+use toycode::instructions;
 use toycode::session::{Session, SessionManager};
 use toycode::tools::default_registry;
 use tracing::{error, info, warn};
@@ -234,7 +235,10 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
         Arc::new(RwLock::new(previous.map(|text| {
             AgentMessage::system(format!("{}{text}", compact::SUMMARY_PREFIX))
         })));
-    let transform = context::transform_with_summary(summary.clone());
+    let profile = Profile::current();
+    let layers = instructions::build_layers(profile, env);
+    let instruction_tokens = context::estimate_tokens(&layers);
+    let transform = context::transform_with_layers(summary.clone(), layers);
 
     let tools = Arc::new(default_registry());
     let cancel = CancellationToken::new();
@@ -269,7 +273,7 @@ async fn run(env: &Env, config: &Config) -> Result<(), Box<dyn Error>> {
         session.append(message);
     }
 
-    let tokens = context::estimate_tokens(&session.context());
+    let tokens = context::estimate_tokens(&session.context()) + instruction_tokens;
     if context::needs_compaction(tokens, model.context_window, DEFAULT_RESERVE_TOKENS) {
         let previous_text = find_previous_summary(&session);
         let generated = compact::compact(

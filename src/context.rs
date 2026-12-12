@@ -69,12 +69,16 @@ pub fn needs_compaction(tokens: u64, context_window: u32, reserve_tokens: u64) -
     tokens > (context_window as u64).saturating_sub(reserve_tokens)
 }
 
-/// 构造上下文变换：有摘要时用摘要加最近消息替换全部历史。
-pub fn transform_with_summary(summary: Arc<RwLock<Option<AgentMessage>>>) -> ContextTransform {
+/// 构造上下文变换：常驻层置顶，摘要替代旧历史，窗口只裁历史段。
+pub fn transform_with_layers(
+    summary: Arc<RwLock<Option<AgentMessage>>>,
+    layers: Vec<AgentMessage>,
+) -> ContextTransform {
     Arc::new(move |messages| {
         let guard = summary.read().expect("summary lock poisoned");
+        let mut projected = layers.clone();
         match guard.as_ref() {
-            None => messages.to_vec(),
+            None => projected.extend_from_slice(messages),
             Some(summary) => {
                 let filtered: Vec<AgentMessage> = messages
                     .iter()
@@ -82,13 +86,17 @@ pub fn transform_with_summary(summary: Arc<RwLock<Option<AgentMessage>>>) -> Con
                     .cloned()
                     .collect();
                 let keep_from = filtered.len().saturating_sub(RECENT_DETAILS);
-                let mut projected = Vec::with_capacity(RECENT_DETAILS + 1);
                 projected.push(summary.clone());
                 projected.extend_from_slice(&filtered[keep_from..]);
-                projected
             }
         }
+        projected
     })
+}
+
+/// 构造仅含摘要的上下文变换。
+pub fn transform_with_summary(summary: Arc<RwLock<Option<AgentMessage>>>) -> ContextTransform {
+    transform_with_layers(summary, Vec::new())
 }
 
 #[cfg(test)]
@@ -199,6 +207,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn transform_keeps_layers_with_summary() {
+        let summary = Arc::new(RwLock::new(Some(AgentMessage::system("summary"))));
+        let transform = transform_with_layers(summary, vec![AgentMessage::system("base")]);
+        let messages: Vec<AgentMessage> = (0..10)
+            .map(|index| AgentMessage::user(format!("m{index}")))
+            .collect();
+        let projected = transform(&messages);
+        assert_eq!(projected[0], AgentMessage::system("base"));
+        assert_eq!(projected[1], AgentMessage::system("summary"));
+        assert_eq!(projected.len(), RECENT_DETAILS + 2);
+    }
+
+    #[test]
+    fn transform_keeps_layers_without_summary() {
+        let summary = Arc::new(RwLock::new(None));
+        let transform = transform_with_layers(summary, vec![AgentMessage::system("base")]);
+        let messages = vec![AgentMessage::user("a"), AgentMessage::user("b")];
+        let projected = transform(&messages);
+        assert_eq!(projected[0], AgentMessage::system("base"));
+        assert_eq!(&projected[1..], messages.as_slice());
+    }
+
+    #[test]
+    fn transform_does_not_mutate_messages() {
+        let summary = Arc::new(RwLock::new(Some(AgentMessage::system("summary"))));
+        let transform = transform_with_layers(summary, vec![AgentMessage::system("base")]);
+        let messages = vec![AgentMessage::user("a"), AgentMessage::user("b")];
+        let projected = transform(&messages);
+        assert_eq!(projected.len(), 4);
+        assert_eq!(messages, vec![AgentMessage::user("a"), AgentMessage::user("b")]);
     }
 
     #[test]

@@ -1,0 +1,162 @@
+//! Skills 索引：启动时只暴露目录，完整内容由模型按需读取。
+
+use std::fs;
+use std::path::PathBuf;
+
+use tracing::warn;
+
+use crate::config::{self, Env, Profile};
+use crate::instructions::escape_xml;
+
+/// 返回 skills 根目录：dev 用工作区配置目录，release 用 XDG 配置目录。
+pub fn skills_dir(profile: Profile, env: &Env) -> Option<PathBuf> {
+    Some(config::config_dirs(profile, env).into_iter().next()?.join("skills"))
+}
+
+/// 扫描 skills 目录并渲染 available_skills 索引，空目录返回空串。
+pub fn load_index(profile: Profile, env: &Env) -> String {
+    let Some(root) = skills_dir(profile, env) else {
+        return String::new();
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return String::new();
+    };
+    let mut skills = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path().join("SKILL.md");
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some((name, description)) = parse_frontmatter(&text) else {
+            warn!(path = %path.display(), "failed to parse SKILL.md frontmatter");
+            continue;
+        };
+        skills.push((name, description, path));
+    }
+    skills.sort_by(|left, right| left.0.cmp(&right.0));
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut output = String::from("<available_skills>");
+    for (name, description, path) in skills {
+        output.push_str("\n<skill>\n<name>");
+        output.push_str(&escape_xml(&name));
+        output.push_str("</name>\n<description>");
+        output.push_str(&escape_xml(&description));
+        output.push_str("</description>\n<location>");
+        output.push_str(&escape_xml(&path.to_string_lossy()));
+        output.push_str("</location>\n</skill>");
+    }
+    output.push_str("\n</available_skills>");
+    output
+}
+
+fn parse_frontmatter(text: &str) -> Option<(String, String)> {
+    let body = text.strip_prefix("---")?;
+    let end = body.find("\n---")?;
+    let mut name = None;
+    let mut description = None;
+    for line in body[..end].lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['"', '\'']).to_owned();
+        match key.trim() {
+            "name" => name = Some(value),
+            "description" => description = Some(value),
+            _ => {}
+        }
+    }
+    Some((name?, description?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("toycode-skills-{}-{name}", std::process::id()))
+    }
+
+    fn write(path: &std::path::Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn index_renders_skills_sorted_by_name() {
+        let root = temp_root("index");
+        let _ = fs::remove_dir_all(&root);
+        write(
+            &root.join(".dev/config/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Do alpha things\n---\n# Alpha",
+        );
+        write(
+            &root.join(".dev/config/skills/beta/SKILL.md"),
+            "---\nname: beta\ndescription: Do beta things\n---\n",
+        );
+        let env = Env {
+            cwd: Some(root.clone()),
+            ..Env::default()
+        };
+        let index = load_index(Profile::Dev, &env);
+        assert!(index.contains("<name>alpha</name>"));
+        assert!(index.contains("<description>Do alpha things</description>"));
+        assert!(index.contains("<location>"));
+        assert!(index.find("alpha").unwrap() < index.find("beta").unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_skills_dir_returns_empty() {
+        let root = temp_root("empty");
+        let _ = fs::remove_dir_all(&root);
+        let env = Env {
+            cwd: Some(root.clone()),
+            ..Env::default()
+        };
+        assert_eq!(load_index(Profile::Dev, &env), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skills_dir_uses_release_config_dir() {
+        let root = temp_root("release-dir");
+        let env = Env {
+            config_dir: Some(root.clone()),
+            ..Env::default()
+        };
+        assert_eq!(
+            skills_dir(Profile::Release, &env),
+            Some(root.join("toycode/skills"))
+        );
+    }
+
+    #[test]
+    fn skills_dir_returns_none_without_config_dir() {
+        let env = Env::default();
+        assert_eq!(skills_dir(Profile::Dev, &env), None);
+        assert_eq!(skills_dir(Profile::Release, &env), None);
+    }
+
+    #[test]
+    fn bad_frontmatter_is_skipped() {
+        let root = temp_root("bad");
+        let _ = fs::remove_dir_all(&root);
+        write(
+            &root.join(".dev/config/skills/bad/SKILL.md"),
+            "no frontmatter here",
+        );
+        let env = Env {
+            cwd: Some(root.clone()),
+            ..Env::default()
+        };
+        assert_eq!(load_index(Profile::Dev, &env), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -5,6 +5,8 @@
 pub mod compact;
 pub mod config;
 pub mod context;
+pub mod instructions;
 pub mod logging;
 pub mod session;
+pub mod skills;
 pub mod tools;
