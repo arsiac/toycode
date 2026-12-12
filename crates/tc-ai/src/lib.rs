@@ -11,4 +11,6 @@ pub use message::{
     AssistantMessage, ContentBlock, LlmMessage, Role, StopReason, TokenPrices, ToolSpec, Usage,
 };
 pub use openai::OpenAiProvider;
-pub use provider::{ContentDelta, EventStream, Model, Provider, RequestOptions, StreamEvent};
+pub use provider::{
+    ContentDelta, DiscoveredModel, EventStream, Model, Provider, RequestOptions, StreamEvent,
+};

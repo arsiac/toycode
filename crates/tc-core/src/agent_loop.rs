@@ -153,7 +153,12 @@ async fn execute_one(
     }) as Box<dyn Fn(ToolUpdate) + Send + Sync>;
 
     let mut result = tool
-        .execute_with_updates(&call.id, call.arguments.clone(), cancel.clone(), Some(on_update))
+        .execute_with_updates(
+            &call.id,
+            call.arguments.clone(),
+            cancel.clone(),
+            Some(on_update),
+        )
         .await;
 
     let mut hook_context = HookContext::new(HookEvent::ToolResult);
@@ -183,7 +188,8 @@ async fn execute_batch(
     events: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Vec<ToolResult> {
     let mut results: Vec<(usize, ToolResult)> = Vec::with_capacity(calls.len());
-    let mut pending: Vec<(usize, JoinHandle<ToolResult>)> = Vec::new();
+    // 三元组：(原索引, 写目标, 任务句柄)；写目标用于同批冲突检测。
+    let mut pending: Vec<(usize, Option<std::path::PathBuf>, JoinHandle<ToolResult>)> = Vec::new();
 
     for (index, mut call) in calls.into_iter().enumerate() {
         emit(
@@ -230,10 +236,13 @@ async fn execute_batch(
         let mut hook_context = HookContext::new(HookEvent::ToolCall);
         hook_context.tool_call = Some(call.clone());
         let errors = extensions.run_hooks(HookEvent::ToolCall, &mut hook_context);
-        let blocked = errors.into_iter().next().or_else(|| match &hook_context.decision {
-            HookDecision::Block(reason) => Some(reason.clone()),
-            HookDecision::Continue => None,
-        });
+        let blocked = errors
+            .into_iter()
+            .next()
+            .or_else(|| match &hook_context.decision {
+                HookDecision::Block(reason) => Some(reason.clone()),
+                HookDecision::Continue => None,
+            });
         if let Some(reason) = blocked {
             info!(tool = %call.name, id = %call.id, reason = %reason, "tool call blocked by hook");
             let result = ToolResult::error(reason);
@@ -253,8 +262,16 @@ async fn execute_batch(
             call.arguments = modified.arguments;
         }
 
-        if tool.execution_mode() == ExecutionMode::Sequential {
-            for (pending_index, handle) in pending.drain(..) {
+        // 写目标用 hook 改写后的参数提取；与已提交任务目标冲突则退化为串行。
+        let target = tool.write_target(&call.arguments);
+        let conflict = target.as_ref().is_some_and(|target| {
+            pending
+                .iter()
+                .any(|(_, pending_target, _)| pending_target.as_ref() == Some(target))
+        });
+
+        if tool.execution_mode() == ExecutionMode::Sequential || conflict {
+            for (pending_index, _, handle) in pending.drain(..) {
                 let result = handle
                     .await
                     .unwrap_or_else(|_| ToolResult::error("tool task failed"));
@@ -269,14 +286,20 @@ async fn execute_batch(
             let task_call = call.clone();
             let task_tool = Arc::clone(&tool);
             let handle = tokio::spawn(async move {
-                execute_one(&task_extensions, &task_tool, &task_call, &task_cancel, &task_events)
-                    .await
+                execute_one(
+                    &task_extensions,
+                    &task_tool,
+                    &task_call,
+                    &task_cancel,
+                    &task_events,
+                )
+                .await
             });
-            pending.push((index, handle));
+            pending.push((index, target, handle));
         }
     }
 
-    for (index, handle) in pending {
+    for (index, _, handle) in pending {
         let result = handle
             .await
             .unwrap_or_else(|_| ToolResult::error("tool task failed"));
@@ -322,15 +345,7 @@ pub async fn run_agent_with_transform(
 ) -> Result<(), AgentError> {
     let extensions = Arc::new(ExtensionRegistry::with_tools((*tools).clone()));
     run_agent_with_extensions(
-        provider,
-        model,
-        messages,
-        extensions,
-        steering,
-        follow_up,
-        cancel,
-        events,
-        options,
+        provider, model, messages, extensions, steering, follow_up, cancel, events, options,
         transform,
     )
     .await

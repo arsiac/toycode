@@ -7,25 +7,22 @@ edition.workspace = true
 resolver = "3"
 members = [
     "crates/tc-ai",
+    "crates/tc-agent",
+    "crates/tc-config",
     "crates/tc-core",
+    "crates/tc-mcp",
     "crates/tc-tui",
 ]
 
 [dependencies]
-tc-ai.workspace = true
-tc-core.workspace = true
+tc-agent.workspace = true
+tc-config.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
-futures.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-toml.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
-dirs.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
+clap.workspace = true
 
 [lints]
 workspace = true
@@ -53,9 +50,17 @@ reqwest = { version = "0.12", default-features = false, features = ["stream", "j
 thiserror = "2"
 async-trait = "0.1"
 dirs = "6"
+clap = { version = "4", features = ["derive"] }
+unicode-width = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 
 tc-ai = { path = "crates/tc-ai" }
+tc-agent = { path = "crates/tc-agent" }
+tc-config = { path = "crates/tc-config" }
 tc-core = { path = "crates/tc-core" }
+tc-mcp = { path = "crates/tc-mcp" }
+tc-tui = { path = "crates/tc-tui" }
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }

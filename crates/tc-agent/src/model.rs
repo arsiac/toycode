@@ -1,0 +1,583 @@
+//! 模型目录快照、候选选择与运行时切换。
+
+use tc_ai::{DiscoveredModel, Model, OpenAiProvider};
+use tc_config::{self, Config, DefaultConfig, Env, ProviderEntry};
+use tc_core::AgentEvent;
+use tc_tui::{ModelChoiceInfo, ModelUi};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+/// 模型目录刷新超时，失败时降级为已有缓存。
+const CATALOG_REFRESH_TIMEOUT_SECS: u64 = 15;
+
+/// 从端点发现结果构造模型候选。
+fn discovered_choice(
+    id: &str,
+    entry: &ProviderEntry,
+    api_key: Option<String>,
+    item: DiscoveredModel,
+    defaults: &DefaultConfig,
+) -> tc_config::ModelChoice {
+    let context_window = if item.context_window_provided {
+        item.context_window
+    } else {
+        defaults.context_window.unwrap_or(item.context_window)
+    };
+    let reasoning = if item.reasoning_provided {
+        item.reasoning
+    } else {
+        defaults.reasoning.unwrap_or(item.reasoning)
+    };
+    tc_config::ModelChoice {
+        provider: id.to_owned(),
+        provider_name: entry.name.clone(),
+        kind: entry.kind.clone(),
+        base_url: entry.base_url.clone(),
+        timeout: entry.timeout,
+        api_key,
+        default: entry.default_model.as_deref() == Some(item.id.as_str())
+            || defaults.model.as_deref() == Some(item.id.as_str()),
+        model: tc_config::ModelEntry {
+            id: item.id,
+            context_window,
+            reasoning,
+            reasoning_effort: item
+                .reasoning_effort
+                .or_else(|| defaults.reasoning_effort.clone()),
+        },
+    }
+}
+
+/// 按需刷新模型目录：只补尚无候选的 provider，失败保留缓存并返回状态文案。
+pub(crate) async fn refresh_catalog(
+    config: &Config,
+    env: &Env,
+    choices: &mut Vec<tc_config::ModelChoice>,
+    only: Option<&str>,
+) -> String {
+    let targets: Vec<_> = config
+        .providers
+        .iter()
+        .filter(|(id, _)| only.is_none_or(|selected| selected == id.as_str()))
+        .filter(|(id, _)| !choices.iter().any(|choice| choice.provider == id.as_str()))
+        .collect();
+    if targets.is_empty() {
+        return "Model catalogs refreshed.".to_owned();
+    }
+    let found = futures::future::join_all(targets.into_iter().map(|(id, entry)| async move {
+        let api_key = config
+            .resolve(Some(id), env)
+            .ok()
+            .map(|resolved| resolved.api_key);
+        let models = match api_key.clone() {
+            Some(key) => {
+                let provider = OpenAiProvider::with_timeout(
+                    entry.base_url.clone(),
+                    key,
+                    CATALOG_REFRESH_TIMEOUT_SECS,
+                );
+                match provider.fetch_models().await {
+                    Ok(models) => Ok(models),
+                    Err(error) => Err(format!("{error}")),
+                }
+            }
+            None => Err("missing API key".to_owned()),
+        };
+        (id.clone(), entry.clone(), api_key, models)
+    }))
+    .await;
+    let mut failed = Vec::new();
+    for (id, entry, api_key, models) in found {
+        match models {
+            Ok(models) => {
+                for item in models {
+                    choices.push(discovered_choice(
+                        &id,
+                        &entry,
+                        api_key.clone(),
+                        item,
+                        &config.defaults,
+                    ));
+                }
+            }
+            Err(error) => {
+                warn!(provider = %id, error = %error, "model catalog refresh failed");
+                failed.push(id);
+            }
+        }
+    }
+    if failed.is_empty() {
+        "Model catalogs refreshed.".to_owned()
+    } else {
+        format!(
+            "Could not refresh {}; showing cached models.",
+            failed.join(", ")
+        )
+    }
+}
+
+/// 按 provider 与可选模型 ID 从目录中选取启动模型。
+pub(crate) fn select_choice<'a>(
+    choices: &'a [tc_config::ModelChoice],
+    provider: &str,
+    requested: Option<&str>,
+) -> Result<&'a tc_config::ModelChoice, Box<dyn std::error::Error>> {
+    let candidates: Vec<_> = choices
+        .iter()
+        .filter(|choice| choice.provider == provider)
+        .collect();
+    if candidates.is_empty() {
+        return Err(tc_config::ConfigError::NoModels(provider.to_owned()).into());
+    }
+    let chosen = match requested {
+        Some(id) => candidates
+            .iter()
+            .find(|choice| choice.model.id == id)
+            .copied()
+            .ok_or_else(|| {
+                tc_config::ConfigError::ModelNotFound(provider.to_owned(), id.to_owned())
+            })?,
+        None => candidates
+            .iter()
+            .copied()
+            .find(|choice| choice.default)
+            .unwrap_or(candidates[0]),
+    };
+    Ok(chosen)
+}
+
+/// 用候选重建运行时 provider 与 model。
+pub(crate) fn runtime_from_choice(
+    choice: &tc_config::ModelChoice,
+) -> Result<(OpenAiProvider, Model), tc_config::ModelChoiceError> {
+    if choice.kind != "openai" {
+        return Err(tc_config::ModelChoiceError::UnsupportedKind(
+            choice.kind.clone(),
+        ));
+    }
+    let api_key = choice
+        .api_key
+        .clone()
+        .ok_or_else(|| tc_config::ModelChoiceError::ApiKeyMissing(choice.provider.clone()))?;
+    let provider = OpenAiProvider::with_timeout(choice.base_url.clone(), api_key, choice.timeout);
+    let model = Model::with_options(
+        choice.model.id.clone(),
+        choice.provider.clone(),
+        choice.model.context_window,
+        choice.model.reasoning,
+        choice.model.reasoning_effort.clone(),
+    );
+    Ok((provider, model))
+}
+
+/// 生成 `/model` 列表：当前 → 默认 → provider → ID 排序，当前模型以 `*` 标记。
+pub(crate) fn format_model_list(choices: &[tc_config::ModelChoice], current: &Model) -> String {
+    let mut ordered: Vec<&tc_config::ModelChoice> = choices.iter().collect();
+    ordered.sort_by(|a, b| {
+        let a_key = (
+            a.provider != current.provider || a.model.id != current.id,
+            !a.default,
+            a.provider.as_str(),
+            a.model.id.as_str(),
+        );
+        let b_key = (
+            b.provider != current.provider || b.model.id != current.id,
+            !b.default,
+            b.provider.as_str(),
+            b.model.id.as_str(),
+        );
+        a_key.cmp(&b_key)
+    });
+    let mut lines = vec!["Available models:".to_owned()];
+    for choice in ordered {
+        let active = choice.provider == current.provider && choice.model.id == current.id;
+        lines.push(format!(
+            "  {}/{}{}",
+            choice.provider,
+            choice.model.id,
+            if active { " *" } else { "" }
+        ));
+    }
+    if choices.is_empty() {
+        lines.push("  (none)".to_owned());
+    }
+    lines.join("\n")
+}
+
+/// 从 TUI 命令中提取 `/model` 的参数；非 model 命令返回 None。
+pub(crate) fn model_arg(command: &str) -> Option<&str> {
+    let rest = command.strip_prefix("model")?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+/// 把目录转换为 TUI 选择器候选。
+fn model_infos(choices: &[tc_config::ModelChoice], current: &Model) -> Vec<ModelChoiceInfo> {
+    choices
+        .iter()
+        .map(|choice| ModelChoiceInfo {
+            provider: choice.provider.clone(),
+            provider_name: choice.provider_name.clone(),
+            id: choice.model.id.clone(),
+            default: choice.default,
+            current: choice.provider == current.provider && choice.model.id == current.id,
+        })
+        .collect()
+}
+
+/// 打开（或刷新）TUI 覆盖式模型选择器。
+fn open_model_selector(
+    choices: &[tc_config::ModelChoice],
+    model: &Model,
+    search: &str,
+    status: &str,
+    model_ui_tx: &mpsc::UnboundedSender<ModelUi>,
+) {
+    let _ = model_ui_tx.send(ModelUi::Open {
+        choices: model_infos(choices, model),
+        search: search.to_owned(),
+        status: status.to_owned(),
+    });
+}
+
+/// 记录切换后实际生效的模型参数。
+fn log_model_switched(model: &Model) {
+    info!(
+        provider = %model.provider,
+        model = %model.id,
+        context_window = model.context_window,
+        reasoning = model.reasoning,
+        reasoning_effort = ?model.reasoning_effort,
+        "model switched"
+    );
+}
+
+/// 执行 TUI 的 `/model`：无参数或未命中时打开选择器，命中时切换模型。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_model_command(
+    arg: &str,
+    config: &Config,
+    env: &Env,
+    choices: &mut Vec<tc_config::ModelChoice>,
+    provider: &mut OpenAiProvider,
+    model: &mut Model,
+    model_ui_tx: &mpsc::UnboundedSender<ModelUi>,
+    info_tx: &mpsc::UnboundedSender<String>,
+    notice_tx: &mpsc::UnboundedSender<String>,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    let arg = arg.trim();
+    let cached = if arg.is_empty() {
+        None
+    } else {
+        tc_config::find_model_choice(choices, arg).ok().cloned()
+    };
+    let status = if arg.is_empty() || cached.is_none() {
+        Some(refresh_catalog(config, env, choices, None).await)
+    } else {
+        None
+    };
+    if arg.is_empty() {
+        open_model_selector(
+            choices,
+            model,
+            "",
+            status.as_deref().unwrap_or(""),
+            model_ui_tx,
+        );
+        return;
+    }
+    let choice = cached.or_else(|| tc_config::find_model_choice(choices, arg).ok().cloned());
+    match choice {
+        Some(choice) => match runtime_from_choice(&choice) {
+            Ok((next_provider, next_model)) => {
+                *provider = next_provider;
+                *model = next_model;
+                log_model_switched(model);
+                let _ = info_tx.send(format!(
+                    "model switched to {}/{}",
+                    choice.provider, choice.model.id
+                ));
+                let _ = events.send(AgentEvent::ModelSwitched {
+                    model: format!("{}/{}", model.provider, model.id),
+                });
+            }
+            Err(error) => {
+                let _ = notice_tx.send(error.to_string());
+            }
+        },
+        None => open_model_selector(
+            choices,
+            model,
+            arg,
+            status.as_deref().unwrap_or(""),
+            model_ui_tx,
+        ),
+    }
+}
+
+/// 切换模型并同步页脚。
+pub(crate) fn select_model_runtime(
+    spec: &str,
+    choices: &[tc_config::ModelChoice],
+    provider: &mut OpenAiProvider,
+    model: &mut Model,
+    info_tx: &mpsc::UnboundedSender<String>,
+    notice_tx: &mpsc::UnboundedSender<String>,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    match tc_config::find_model_choice(choices, spec) {
+        Ok(choice) => match runtime_from_choice(choice) {
+            Ok((next_provider, next_model)) => {
+                *provider = next_provider;
+                *model = next_model;
+                log_model_switched(model);
+                let _ = info_tx.send(format!(
+                    "model switched to {}/{}",
+                    choice.provider, choice.model.id
+                ));
+                let _ = events.send(AgentEvent::ModelSwitched {
+                    model: format!("{}/{}", model.provider, model.id),
+                });
+            }
+            Err(error) => {
+                let _ = notice_tx.send(error.to_string());
+            }
+        },
+        Err(error) => {
+            let _ = notice_tx.send(error.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_choice(provider: &str, model: &str, api_key: Option<&str>) -> tc_config::ModelChoice {
+        tc_config::ModelChoice {
+            provider: provider.to_owned(),
+            provider_name: provider.to_uppercase(),
+            kind: "openai".to_owned(),
+            base_url: "http://localhost/v1".to_owned(),
+            timeout: 30,
+            api_key: api_key.map(str::to_owned),
+            default: false,
+            model: tc_config::ModelEntry {
+                id: model.to_owned(),
+                context_window: 8192,
+                reasoning: false,
+                reasoning_effort: None,
+            },
+        }
+    }
+
+    #[test]
+    fn select_choice_prefers_requested_then_default() {
+        let mut choices = vec![
+            test_choice("local", "a", Some("key")),
+            test_choice("local", "b", Some("key")),
+            test_choice("remote", "c", Some("key")),
+        ];
+        choices[1].default = true;
+        assert_eq!(
+            select_choice(&choices, "local", None).unwrap().model.id,
+            "b"
+        );
+        assert_eq!(
+            select_choice(&choices, "local", Some("b"))
+                .unwrap()
+                .model
+                .id,
+            "b"
+        );
+        assert!(select_choice(&choices, "missing", None).is_err());
+        assert!(select_choice(&choices, "local", Some("c")).is_err());
+    }
+
+    #[test]
+    fn runtime_from_choice_builds_model_and_validates() {
+        let choice = test_choice("local", "a", Some("key"));
+        let (_provider, model) = runtime_from_choice(&choice).unwrap();
+        assert_eq!(model.id, "a");
+        assert_eq!(model.provider, "local");
+        assert_eq!(model.context_window, 8192);
+
+        let no_key = test_choice("local", "a", None);
+        assert!(matches!(
+            runtime_from_choice(&no_key),
+            Err(tc_config::ModelChoiceError::ApiKeyMissing(_))
+        ));
+        let mut bad_kind = test_choice("local", "a", Some("key"));
+        bad_kind.kind = "other".to_owned();
+        assert!(matches!(
+            runtime_from_choice(&bad_kind),
+            Err(tc_config::ModelChoiceError::UnsupportedKind(_))
+        ));
+    }
+
+    #[test]
+    fn discovered_choice_applies_defaults_when_endpoint_omits_metadata() {
+        let entry = ProviderEntry {
+            id: "p".to_owned(),
+            name: "P".to_owned(),
+            kind: "openai".to_owned(),
+            base_url: "http://x".to_owned(),
+            default_model: None,
+            models: Vec::new(),
+            api_key_env: "K".to_owned(),
+            env_file: None,
+            timeout: 30,
+        };
+        let defaults = DefaultConfig {
+            provider: None,
+            model: Some("discovered".to_owned()),
+            context_window: Some(65536),
+            reasoning: Some(true),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let item = DiscoveredModel {
+            id: "discovered".to_owned(),
+            context_window: 128000,
+            reasoning: false,
+            reasoning_effort: None,
+            context_window_provided: false,
+            reasoning_provided: false,
+        };
+        let choice = discovered_choice("p", &entry, Some("key".to_owned()), item, &defaults);
+        assert_eq!(choice.model.context_window, 65536);
+        assert!(choice.model.reasoning);
+        assert_eq!(choice.model.reasoning_effort.as_deref(), Some("high"));
+        assert!(choice.default);
+
+        let explicit = DiscoveredModel {
+            id: "discovered".to_owned(),
+            context_window: 4096,
+            reasoning: false,
+            reasoning_effort: Some("low".to_owned()),
+            context_window_provided: true,
+            reasoning_provided: true,
+        };
+        let choice = discovered_choice("p", &entry, Some("key".to_owned()), explicit, &defaults);
+        assert_eq!(choice.model.context_window, 4096);
+        assert!(!choice.model.reasoning);
+        assert_eq!(choice.model.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn format_model_list_sorts_current_default_then_provider() {
+        let mut choices = vec![
+            test_choice("a", "one", Some("k1")),
+            test_choice("b", "two", Some("k2")),
+            test_choice("c", "three", Some("k3")),
+        ];
+        choices[1].default = true;
+        let model = Model::with_options("three", "c", 8192, false, None);
+        let list = format_model_list(&choices, &model);
+        assert_eq!(list, "Available models:\n  c/three *\n  b/two\n  a/one");
+    }
+
+    #[test]
+    fn model_arg_extracts_only_model_command() {
+        assert_eq!(model_arg("model"), Some(""));
+        assert_eq!(model_arg("model gpt-4o"), Some("gpt-4o"));
+        assert_eq!(model_arg("models"), None);
+        assert_eq!(model_arg("new"), None);
+    }
+
+    #[tokio::test]
+    async fn apply_model_command_opens_selector_and_switches() {
+        let mut choices = vec![
+            test_choice("a", "one", Some("k1")),
+            test_choice("b", "two", Some("k2")),
+        ];
+        let (mut provider, mut model) = runtime_from_choice(&choices[0]).unwrap();
+        let (model_ui_tx, mut model_ui_rx) = mpsc::unbounded_channel();
+        let (info_tx, mut info_rx) = mpsc::unbounded_channel();
+        let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let config = Config {
+            defaults: tc_config::DefaultConfig::default(),
+            logging: tc_config::LoggingConfig::default(),
+            session: tc_config::SessionConfig::default(),
+            display: tc_config::DisplayConfig::default(),
+            providers: std::collections::BTreeMap::new(),
+        };
+        let env = tc_config::Env::default();
+
+        apply_model_command(
+            "",
+            &config,
+            &env,
+            &mut choices,
+            &mut provider,
+            &mut model,
+            &model_ui_tx,
+            &info_tx,
+            &notice_tx,
+            &events_tx,
+        )
+        .await;
+        match model_ui_rx.recv().await.unwrap() {
+            ModelUi::Open {
+                choices, search, ..
+            } => {
+                assert_eq!(choices.len(), 2);
+                assert!(choices.iter().any(|choice| choice.current));
+                assert!(search.is_empty());
+            }
+            ModelUi::Update { .. } => panic!("selector should open"),
+        }
+        assert!(notice_rx.try_recv().is_err());
+        assert!(events_rx.try_recv().is_err());
+
+        apply_model_command(
+            "b/two",
+            &config,
+            &env,
+            &mut choices,
+            &mut provider,
+            &mut model,
+            &model_ui_tx,
+            &info_tx,
+            &notice_tx,
+            &events_tx,
+        )
+        .await;
+        assert_eq!(model.id, "two");
+        assert_eq!(model.provider, "b");
+        assert!(
+            info_rx
+                .recv()
+                .await
+                .unwrap()
+                .contains("model switched to b/two")
+        );
+        assert!(notice_rx.try_recv().is_err());
+        assert!(matches!(
+            events_rx.try_recv().unwrap(),
+            AgentEvent::ModelSwitched { model } if model == "b/two"
+        ));
+
+        apply_model_command(
+            "missing",
+            &config,
+            &env,
+            &mut choices,
+            &mut provider,
+            &mut model,
+            &model_ui_tx,
+            &info_tx,
+            &notice_tx,
+            &events_tx,
+        )
+        .await;
+        match model_ui_rx.recv().await.unwrap() {
+            ModelUi::Open { search, .. } => assert_eq!(search, "missing"),
+            ModelUi::Update { .. } => panic!("selector should open"),
+        }
+    }
+}

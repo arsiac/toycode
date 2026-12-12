@@ -1,0 +1,24 @@
+[package]
+name = "tc-agent"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tc-ai.workspace = true
+tc-config.workspace = true
+tc-core.workspace = true
+tc-mcp.workspace = true
+tc-tui.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+sha2 = "0.10"
+unicode-width.workspace = true

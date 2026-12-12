@@ -1,6 +1,6 @@
 //! 默认四工具：read / write / edit / bash。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -55,7 +55,13 @@ impl ToolDefinition for ReadTool {
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
+    async fn execute(
+        &self,
+        _id: &str,
+        arguments: Value,
+        _cancel: CancellationToken,
+        _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
         let args: ReadArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
@@ -99,26 +105,36 @@ impl ToolDefinition for WriteTool {
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
+    fn write_target(&self, arguments: &Value) -> Option<PathBuf> {
+        arguments
+            .get("path")?
+            .as_str()
+            .map(|path| tc_core::normalize_write_target(Path::new(path)))
+    }
+
+    async fn execute(
+        &self,
+        _id: &str,
+        arguments: Value,
+        _cancel: CancellationToken,
+        _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
         let args: WriteArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
         };
         let path = Path::new(&args.path);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            return ToolResult::error(format!("create directory failed: {error}"));
-        }
-        match std::fs::write(path, &args.content) {
-            Ok(()) => ToolResult::ok(format!(
-                "wrote {} bytes to {}",
-                args.content.len(),
-                args.path
-            )),
-            Err(error) => ToolResult::error(format!("write failed: {error}")),
-        }
+        crate::fslock::with_path_lock(path, async {
+            match crate::fsutil::atomic_write(path, &args.content) {
+                Ok(()) => ToolResult::ok(format!(
+                    "wrote {} bytes to {}",
+                    args.content.len(),
+                    args.path
+                )),
+                Err(error) => ToolResult::error(format!("write failed: {error}")),
+            }
+        })
+        .await
     }
 }
 
@@ -148,34 +164,55 @@ impl ToolDefinition for EditTool {
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, _cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
+    fn write_target(&self, arguments: &Value) -> Option<PathBuf> {
+        arguments
+            .get("path")?
+            .as_str()
+            .map(|path| tc_core::normalize_write_target(Path::new(path)))
+    }
+
+    async fn execute(
+        &self,
+        _id: &str,
+        arguments: Value,
+        _cancel: CancellationToken,
+        _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
         let args: EditArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
         };
-        let text = match std::fs::read_to_string(&args.path) {
-            Ok(text) => text,
-            Err(error) => return ToolResult::error(format!("read failed: {error}")),
-        };
-        let mut parts = text.splitn(3, &args.old_text);
-        let before = parts.next().unwrap_or_default();
-        let after_first = parts.next();
-        let after_second = parts.next();
-        if after_first.is_none() {
-            return ToolResult::error("old_text not found");
-        }
-        if after_second.is_some() {
-            return ToolResult::error("old_text is not unique");
-        }
-        let updated = format!(
-            "{before}{}{}",
-            args.new_text,
-            after_first.unwrap_or_default()
-        );
-        match std::fs::write(&args.path, updated) {
-            Ok(()) => ToolResult::ok(format!("edited {}", args.path)),
-            Err(error) => ToolResult::error(format!("write failed: {error}")),
-        }
+        let path = Path::new(&args.path);
+        let path_display = args.path.clone();
+        crate::fslock::with_path_lock(path, async {
+            let (text, len, mtime) = match crate::fsutil::read_with_snapshot(path) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return ToolResult::error(format!("read failed: {error}")),
+            };
+            let mut parts = text.splitn(3, &args.old_text);
+            let before = parts.next().unwrap_or_default();
+            let after_first = parts.next();
+            let after_second = parts.next();
+            if after_first.is_none() {
+                return ToolResult::error("old_text not found");
+            }
+            if after_second.is_some() {
+                return ToolResult::error("old_text is not unique");
+            }
+            let updated = format!(
+                "{before}{}{}",
+                args.new_text,
+                after_first.unwrap_or_default()
+            );
+            if let Err(error) = crate::fsutil::check_unchanged(path, len, mtime) {
+                return ToolResult::error(error);
+            }
+            match crate::fsutil::atomic_write(path, &updated) {
+                Ok(()) => ToolResult::ok(format!("edited {path_display}")),
+                Err(error) => ToolResult::error(format!("write failed: {error}")),
+            }
+        })
+        .await
     }
 }
 
@@ -209,7 +246,13 @@ impl ToolDefinition for BashTool {
         ExecutionMode::Sequential
     }
 
-    async fn execute(&self, _id: &str, arguments: Value, cancel: CancellationToken, _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>) -> ToolResult {
+    async fn execute(
+        &self,
+        _id: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
         let args: BashArgs = match parse(&arguments) {
             Ok(args) => args,
             Err(result) => return result,
@@ -320,6 +363,75 @@ mod tests {
             .execute("r2", args(json!({"path": path})), cancel, None)
             .await;
         assert_eq!(read.content, "hello rust");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_same_path_keep_both_changes() {
+        let root =
+            std::env::temp_dir().join(format!("toycode-tools-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two three").unwrap();
+        let cancel = CancellationToken::new();
+
+        let edit_a = EditTool.execute(
+            "e1",
+            args(json!({"path": path, "old_text": "one", "new_text": "ONE"})),
+            cancel.clone(),
+            None,
+        );
+        let edit_b = EditTool.execute(
+            "e2",
+            args(json!({"path": path, "old_text": "three", "new_text": "THREE"})),
+            cancel,
+            None,
+        );
+        let (a, b) = tokio::join!(edit_a, edit_b);
+        assert!(!a.is_error);
+        assert!(!b.is_error);
+
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            final_text.contains("ONE") && final_text.contains("THREE"),
+            "both edits should be preserved, actual: {final_text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_leave_no_tmp_files() {
+        let root = std::env::temp_dir().join(format!("toycode-tools-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        let cancel = CancellationToken::new();
+
+        WriteTool
+            .execute(
+                "w",
+                args(json!({"path": path, "content": "hello world"})),
+                cancel.clone(),
+                None,
+            )
+            .await;
+        EditTool
+            .execute(
+                "e",
+                args(json!({"path": path, "old_text": "world", "new_text": "rust"})),
+                cancel,
+                None,
+            )
+            .await;
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello rust");
         let _ = std::fs::remove_dir_all(&root);
     }
 

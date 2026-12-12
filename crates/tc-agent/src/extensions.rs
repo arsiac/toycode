@@ -1,7 +1,7 @@
 //! 示例扩展：路径保护与 Plan 模式。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tc_core::{Extension, ExtensionApi, HookContext, HookEvent, Semantics, ToolCall};
 
@@ -18,7 +18,11 @@ fn is_mutating(call: &ToolCall) -> bool {
 
 /// 返回目标及其是否为命令字符串。
 fn target_of(call: &ToolCall) -> Option<(&str, bool)> {
-    if let Some(command) = call.arguments.get("command").and_then(|value| value.as_str()) {
+    if let Some(command) = call
+        .arguments
+        .get("command")
+        .and_then(|value| value.as_str())
+    {
         return Some((command, true));
     }
     let path = call.arguments.get("path")?.as_str()?;
@@ -38,10 +42,26 @@ fn is_denied(target: &str, command: bool) -> bool {
     })
 }
 
+/// 深度扫描参数树的所有字符串叶子，命中 DENIED 片段即视为危险。
+fn deep_scan(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            DENIED.iter().any(|fragment| text.contains(fragment))
+        }
+        serde_json::Value::Array(items) => items.iter().any(deep_scan),
+        serde_json::Value::Object(map) => map.values().any(deep_scan),
+        _ => false,
+    }
+}
+
 fn guard(context: &mut HookContext) -> Result<(), String> {
     let Some(call) = &context.tool_call else {
         return Ok(());
     };
+    // MCP 工具参数 schema 任意，进入结构化的 path/command 检查前先做值扫描。
+    if call.name.starts_with("mcp__") && deep_scan(&call.arguments) {
+        return Err(format!("path denied in MCP arguments: {}", call.name));
+    }
     if !is_mutating(call) {
         return Ok(());
     }
@@ -98,30 +118,37 @@ impl Extension for PlanModeExtension {
 
     fn register(&self, api: &mut ExtensionApi) {
         let toggle = Arc::clone(&self.enabled);
-        api.register_command("plan", Arc::new(move |context| {
-            let enabled = !toggle.load(Ordering::SeqCst);
-            toggle.store(enabled, Ordering::SeqCst);
-            let tools = if enabled {
-                vec!["read".to_owned()]
-            } else {
-                Vec::new()
-            };
-            context.set_active_tools(if enabled { Some(tools) } else { None });
-        }));
+        api.register_command(
+            "plan",
+            Arc::new(move |context| {
+                let enabled = !toggle.load(Ordering::SeqCst);
+                toggle.store(enabled, Ordering::SeqCst);
+                let tools = if enabled {
+                    vec!["read".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                context.set_active_tools(if enabled { Some(tools) } else { None });
+            }),
+        );
 
         let gate = Arc::clone(&self.enabled);
-        api.add_hook(HookEvent::ToolCall, Semantics::Gate, Arc::new(move |context| {
-            if !gate.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            let Some(call) = &context.tool_call else {
-                return Ok(());
-            };
-            if is_mutating(call) {
-                return Err(format!("{} blocked in plan mode", call.name));
-            }
-            Ok(())
-        }));
+        api.add_hook(
+            HookEvent::ToolCall,
+            Semantics::Gate,
+            Arc::new(move |context| {
+                if !gate.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let Some(call) = &context.tool_call else {
+                    return Ok(());
+                };
+                if is_mutating(call) {
+                    return Err(format!("{} blocked in plan mode", call.name));
+                }
+                Ok(())
+            }),
+        );
 
         let notice = Arc::clone(&self.enabled);
         api.add_hook(
@@ -172,7 +199,11 @@ mod tests {
         registry.load(&PathGuardExtension);
         let mut context = HookContext::new(HookEvent::ToolCall);
         context.tool_call = Some(call("write", json!({"path": "README.md"})));
-        assert!(registry.run_hooks(HookEvent::ToolCall, &mut context).is_empty());
+        assert!(
+            registry
+                .run_hooks(HookEvent::ToolCall, &mut context)
+                .is_empty()
+        );
         assert_eq!(context.decision, HookDecision::Continue);
     }
 
@@ -190,12 +221,47 @@ mod tests {
     }
 
     #[test]
+    fn path_guard_deep_scans_mcp_arguments() {
+        let mut registry = ExtensionRegistry::new();
+        registry.load(&PathGuardExtension);
+        let mut context = HookContext::new(HookEvent::ToolCall);
+        context.tool_call = Some(call(
+            "mcp__demo__write",
+            json!({"target": ".env", "nested": ["ok.txt", {"key": "node_modules"}]}),
+        ));
+        assert_eq!(
+            registry.run_hooks(HookEvent::ToolCall, &mut context),
+            vec!["path denied in MCP arguments: mcp__demo__write"]
+        );
+    }
+
+    #[test]
+    fn path_guard_allows_safe_mcp_arguments() {
+        let mut registry = ExtensionRegistry::new();
+        registry.load(&PathGuardExtension);
+        let mut context = HookContext::new(HookEvent::ToolCall);
+        context.tool_call = Some(call(
+            "mcp__demo__write",
+            json!({"target": "ok.txt", "nested": ["safe"]}),
+        ));
+        assert!(
+            registry
+                .run_hooks(HookEvent::ToolCall, &mut context)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn path_guard_allows_similarly_named_path() {
         let mut registry = ExtensionRegistry::new();
         registry.load(&PathGuardExtension);
         let mut context = HookContext::new(HookEvent::ToolCall);
         context.tool_call = Some(call("write", json!({"path": "my.env.backup"})));
-        assert!(registry.run_hooks(HookEvent::ToolCall, &mut context).is_empty());
+        assert!(
+            registry
+                .run_hooks(HookEvent::ToolCall, &mut context)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -216,9 +282,11 @@ mod tests {
         registry.load(&PlanModeExtension::new());
         assert!(registry.run_command("plan", ""));
         let mut context = HookContext::new(HookEvent::BeforeProviderRequest);
-        assert!(registry
-            .run_hooks(HookEvent::BeforeProviderRequest, &mut context)
-            .is_empty());
+        assert!(
+            registry
+                .run_hooks(HookEvent::BeforeProviderRequest, &mut context)
+                .is_empty()
+        );
         assert!(context.system_prompt.contains("PLAN MODE"));
     }
 
@@ -228,10 +296,7 @@ mod tests {
         registry.load(&PlanModeExtension::new());
         assert!(registry.active_tool_names().is_none());
         assert!(registry.run_command("plan", ""));
-        assert_eq!(
-            registry.active_tool_names(),
-            Some(vec!["read".to_owned()])
-        );
+        assert_eq!(registry.active_tool_names(), Some(vec!["read".to_owned()]));
         assert!(registry.run_command("plan", ""));
         assert!(registry.active_tool_names().is_none());
     }

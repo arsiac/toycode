@@ -13,6 +13,9 @@ pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 /// 图片按固定 token 估算。
 const IMAGE_TOKENS: u64 = 1_200;
 
+/// 宽字符权重，启发式取值，可按实际 provider 调整。
+const WIDE_TOKEN_WEIGHT: u64 = 1;
+
 /// 摘要之后保留的最近消息条数。
 const RECENT_DETAILS: usize = 6;
 
@@ -38,11 +41,9 @@ fn estimate_chars(messages: &[AgentMessage]) -> u64 {
 
 fn estimate_message(message: &AgentMessage) -> u64 {
     match message {
-        AgentMessage::System { text } | AgentMessage::User { text } => {
-            ceil_div4(text.chars().count() as u64)
-        }
+        AgentMessage::System { text } | AgentMessage::User { text } => estimate_text_tokens(text),
         AgentMessage::Assistant { content, .. } => estimate_content(content),
-        AgentMessage::ToolResult { content, .. } => ceil_div4(content.chars().count() as u64),
+        AgentMessage::ToolResult { content, .. } => estimate_text_tokens(content),
     }
 }
 
@@ -50,18 +51,30 @@ fn estimate_content(content: &[ContentBlock]) -> u64 {
     content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text { text } => ceil_div4(text.chars().count() as u64),
-            ContentBlock::Thinking { thinking, .. } => ceil_div4(thinking.chars().count() as u64),
+            ContentBlock::Text { text } => estimate_text_tokens(text),
+            ContentBlock::Thinking { thinking, .. } => estimate_text_tokens(thinking),
             ContentBlock::Image { .. } => IMAGE_TOKENS,
             ContentBlock::ToolCall { arguments, .. } => {
-                ceil_div4(arguments.to_string().len() as u64)
+                estimate_text_tokens(&arguments.to_string())
             }
         })
         .sum()
 }
 
-fn ceil_div4(count: u64) -> u64 {
-    count.div_ceil(4)
+/// 估算文本 token：宽字符按权重计，其余按 4 字符 ≈ 1 token。
+fn estimate_text_tokens(text: &str) -> u64 {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut wide = 0u64;
+    let mut narrow = 0u64;
+    for ch in text.chars() {
+        if ch.width() == Some(2) {
+            wide += 1;
+        } else {
+            narrow += 1;
+        }
+    }
+    wide * WIDE_TOKEN_WEIGHT + narrow.div_ceil(4)
 }
 
 /// 判断 token 占用是否触及压缩阈值。
@@ -105,9 +118,49 @@ mod tests {
     use tc_ai::{StopReason, Usage};
 
     #[test]
-    fn estimate_uses_char_div_four() {
+    fn estimate_ascii_uses_char_div_four() {
         let messages = vec![AgentMessage::user("a".repeat(100))];
         assert_eq!(estimate_tokens(&messages), 25);
+    }
+
+    #[test]
+    fn estimate_cjk_uses_wide_weight() {
+        let messages = vec![AgentMessage::user("汉".repeat(4000))];
+        let tokens = estimate_tokens(&messages);
+        assert_eq!(tokens, 4000 * WIDE_TOKEN_WEIGHT);
+        assert!(tokens >= 4000 / 4, "new formula should not be lower than the old one");
+
+        let japanese = vec![AgentMessage::user("あ".repeat(4000))];
+        let korean = vec![AgentMessage::user("한".repeat(4000))];
+        assert_eq!(estimate_tokens(&japanese), 4000 * WIDE_TOKEN_WEIGHT);
+        assert_eq!(estimate_tokens(&korean), 4000 * WIDE_TOKEN_WEIGHT);
+    }
+
+    #[test]
+    fn estimate_mixed_text_combines_weights() {
+        let messages = vec![AgentMessage::user("Hello 世界")];
+        assert_eq!(estimate_tokens(&messages), 2 + 2 * WIDE_TOKEN_WEIGHT);
+    }
+
+    #[test]
+    fn estimate_tool_result_and_thinking_use_wide_weight() {
+        let messages = vec![
+            AgentMessage::ToolResult {
+                id: "t".to_owned(),
+                name: "read".to_owned(),
+                content: "中文内容".to_owned(),
+                is_error: false,
+            },
+            AgentMessage::Assistant {
+                content: vec![ContentBlock::Thinking {
+                    thinking: "思考过程".to_owned(),
+                    signature: None,
+                }],
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+            },
+        ];
+        assert_eq!(estimate_tokens(&messages), 4 + 4 * WIDE_TOKEN_WEIGHT);
     }
 
     #[test]
@@ -239,7 +292,10 @@ mod tests {
         let messages = vec![AgentMessage::user("a"), AgentMessage::user("b")];
         let projected = transform(&messages);
         assert_eq!(projected.len(), 4);
-        assert_eq!(messages, vec![AgentMessage::user("a"), AgentMessage::user("b")]);
+        assert_eq!(
+            messages,
+            vec![AgentMessage::user("a"), AgentMessage::user("b")]
+        );
     }
 
     #[test]

@@ -1,0 +1,453 @@
+//! 提供商配置：从 XDG 或开发目录读取 TOML 配置，并解析 API Key。
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+const APP_NAME: &str = "toycode";
+const CONFIG_FILE: &str = "config.toml";
+/// 默认日志级别。
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// 默认日志保留天数。
+pub const DEFAULT_KEEP_DAYS: usize = 7;
+/// 默认会话保留天数。
+pub const DEFAULT_SESSION_KEEP_DAYS: usize = 7;
+/// 默认是否显示思考内容。
+pub const DEFAULT_SHOW_THINKING: bool = true;
+/// 默认请求超时秒数。
+pub const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 300;
+/// 模型默认上下文窗口。
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
+/// 模型默认开启思考。
+pub const DEFAULT_REASONING: bool = true;
+
+mod loader;
+mod model_ref;
+mod paths;
+
+pub use loader::{load, parse_env_file};
+pub use model_ref::find_model_choice;
+pub use paths::{cache_dir, config_dirs, data_dir};
+
+/// 配置目录选择的构建类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// 开发构建，使用工作区的 `.dev/config`。
+    Dev,
+    /// 发布构建，使用系统配置目录。
+    Release,
+}
+
+impl Profile {
+    /// 按构建类型返回当前 profile。
+    pub fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Dev
+        } else {
+            Self::Release
+        }
+    }
+}
+
+/// 一个模型的配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    /// 模型 ID。
+    pub id: String,
+    /// 上下文窗口大小。
+    pub context_window: u32,
+    /// 是否开启思考。
+    pub reasoning: bool,
+    /// 思考等级，发送到 OpenAI 兼容端点的 reasoning_effort。
+    pub reasoning_effort: Option<String>,
+}
+
+/// `[default]` 段的全局默认值，模型未提供对应字段时使用。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultConfig {
+    /// 默认 provider 配置键。
+    pub provider: Option<String>,
+    /// 默认模型 ID。
+    pub model: Option<String>,
+    /// 默认上下文窗口。
+    pub context_window: Option<u32>,
+    /// 默认是否开启思考。
+    pub reasoning: Option<bool>,
+    /// 默认思考等级。
+    pub reasoning_effort: Option<String>,
+}
+
+/// 配置中的一个 provider 条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderEntry {
+    /// 配置键，用于 `--provider` 选择。
+    pub id: String,
+    /// 展示名称。
+    pub name: String,
+    /// 服务商类型。
+    pub kind: String,
+    /// API 基础地址。
+    pub base_url: String,
+    /// 默认模型 ID；为空时取第一个模型。
+    pub default_model: Option<String>,
+    /// 配置的模型列表；为空时从 API 端点动态发现。
+    pub models: Vec<ModelEntry>,
+    /// 存放 API Key 的环境变量名。
+    pub api_key_env: String,
+    /// 环境变量文件名，相对配置目录。
+    pub env_file: Option<PathBuf>,
+    /// 请求超时秒数。
+    pub timeout: u64,
+}
+
+/// 已解析出 API Key 的 provider 配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProvider {
+    /// 配置键。
+    pub id: String,
+    /// 展示名称。
+    pub name: String,
+    /// 服务商类型。
+    pub kind: String,
+    /// API 基础地址。
+    pub base_url: String,
+    /// 默认模型 ID。
+    pub default_model: Option<String>,
+    /// 可用模型列表。
+    pub models: Vec<ModelEntry>,
+    /// 请求超时秒数。
+    pub timeout: u64,
+    /// 解析出的 API Key。
+    pub api_key: String,
+}
+
+impl ResolvedProvider {
+    /// 按 --model、配置默认、列表顺序选择模型。
+    pub fn select_model(&self, requested: Option<&str>) -> Result<&ModelEntry, ConfigError> {
+        if self.models.is_empty() {
+            return Err(ConfigError::NoModels(self.id.clone()));
+        }
+        let id = requested
+            .or(self.default_model.as_deref())
+            .unwrap_or(&self.models[0].id);
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .ok_or_else(|| ConfigError::ModelNotFound(self.id.clone(), id.to_owned()))
+    }
+}
+
+/// `/model` 可切换的一个模型候选，携带重建 Provider 所需的连接信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// provider 配置键。
+    pub provider: String,
+    /// provider 展示名称。
+    pub provider_name: String,
+    /// 服务商类型。
+    pub kind: String,
+    /// API 基础地址。
+    pub base_url: String,
+    /// 请求超时秒数。
+    pub timeout: u64,
+    /// 解析出的 API Key，缺失时无法切换到该模型。
+    pub api_key: Option<String>,
+    /// 是否为 provider 配置的默认模型。
+    pub default: bool,
+    /// 模型配置。
+    pub model: ModelEntry,
+}
+
+/// 模型候选解析错误。
+#[derive(Debug, Error)]
+pub enum ModelChoiceError {
+    /// 未找到模型。
+    #[error("model not found: {0}")]
+    NotFound(String),
+    /// provider 缺少 API Key。
+    #[error("provider {0} is missing API key")]
+    ApiKeyMissing(String),
+    /// 不支持的服务商类型。
+    #[error("unsupported provider kind: {0}")]
+    UnsupportedKind(String),
+}
+
+/// 日志配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggingConfig {
+    /// 日志级别。
+    pub level: String,
+    /// 日志保留天数。
+    pub keep_days: usize,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: DEFAULT_LOG_LEVEL.to_owned(),
+            keep_days: DEFAULT_KEEP_DAYS,
+        }
+    }
+}
+
+/// 会话配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// 会话保留天数。
+    pub keep_days: usize,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            keep_days: DEFAULT_SESSION_KEEP_DAYS,
+        }
+    }
+}
+
+/// 显示配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayConfig {
+    /// 是否显示思考内容。
+    pub thinking: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            thinking: DEFAULT_SHOW_THINKING,
+        }
+    }
+}
+
+/// 完整的运行配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// `[default]` 段的全局默认值。
+    pub defaults: DefaultConfig,
+    /// 日志配置。
+    pub logging: LoggingConfig,
+    /// 会话配置。
+    pub session: SessionConfig,
+    /// 显示配置。
+    pub display: DisplayConfig,
+    /// provider 配置集合。
+    pub providers: BTreeMap<String, ProviderEntry>,
+}
+
+/// 配置加载与解析错误。
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// 未找到配置文件。
+    #[error("config file {CONFIG_FILE} not found (searched: {0})")]
+    NotFound(String),
+    /// 读取配置失败。
+    #[error("failed to read config: {0}")]
+    Read(#[from] io::Error),
+    /// 解析配置失败。
+    #[error("failed to parse config: {0}")]
+    Parse(#[from] toml::de::Error),
+    /// 配置中没有 provider。
+    #[error("no providers configured")]
+    NoProviders,
+    /// 未设置默认 provider。
+    #[error("no default provider set; configure default or pass --provider")]
+    DefaultMissing,
+    /// 指定的 provider 不存在。
+    #[error("provider not found: {0}")]
+    ProviderNotFound(String),
+    /// provider 没有可用模型。
+    #[error("provider {0} has no models configured or discovered")]
+    NoModels(String),
+    /// 指定的模型不存在。
+    #[error("model {1} not found in provider {0}")]
+    ModelNotFound(String, String),
+    /// 使用了已废弃的 model 字段。
+    #[error(
+        "provider {0} uses removed `model` field; use `models = [...]`, or `default_model` plus `[[provider.{0}.models]]`"
+    )]
+    RemovedModelField(String),
+    /// 缺少 API Key。
+    #[error("provider {id} is missing API key: environment variable {env_name} is not set")]
+    ApiKeyMissing {
+        /// provider 配置键。
+        id: String,
+        /// 环境变量名。
+        env_name: String,
+    },
+    /// 读取 env_file 失败。
+    #[error("failed to read env file {path}: {source}")]
+    EnvFileRead {
+        /// 文件路径。
+        path: PathBuf,
+        /// 底层错误。
+        source: io::Error,
+    },
+    /// env_file 不是合法文件名。
+    #[error("env_file must be a file name inside the config directory: {0}")]
+    InvalidEnvFile(String),
+    /// 日志保留天数为零。
+    #[error("logging.keep_days must be greater than zero")]
+    InvalidKeepDays,
+    /// 会话保留天数为零。
+    #[error("session.keep_days must be greater than zero")]
+    InvalidSessionKeepDays,
+    /// 环境变量名为空。
+    #[error("api_key_env must not be empty")]
+    EmptyApiKeyEnv,
+}
+
+/// 进程环境快照，便于在不修改真实环境变量的情况下测试。
+#[derive(Debug, Default)]
+pub struct Env {
+    /// 当前工作目录。
+    pub cwd: Option<PathBuf>,
+    /// 系统配置根目录，由 dirs 解析。
+    pub config_dir: Option<PathBuf>,
+    /// 系统缓存根目录，由 dirs 解析。
+    pub cache_dir: Option<PathBuf>,
+    /// 系统数据根目录，由 dirs 解析。
+    pub data_dir: Option<PathBuf>,
+    /// 进程环境变量快照。
+    pub vars: HashMap<String, String>,
+}
+
+impl Env {
+    /// 从当前进程采集环境快照。
+    pub fn from_process() -> Self {
+        Self {
+            cwd: std::env::current_dir().ok(),
+            config_dir: dirs::config_dir(),
+            cache_dir: dirs::cache_dir(),
+            data_dir: dirs::data_dir(),
+            vars: std::env::vars().collect(),
+        }
+    }
+}
+
+impl Config {
+    /// 选取 provider 并解析 API Key，进程环境变量优先于 env_file。
+    pub fn resolve(&self, id: Option<&str>, env: &Env) -> Result<ResolvedProvider, ConfigError> {
+        if self.providers.is_empty() {
+            return Err(ConfigError::NoProviders);
+        }
+        let selected = match id {
+            Some(id) => id.to_owned(),
+            None => match &self.defaults.provider {
+                Some(default) => default.clone(),
+                None if self.providers.len() == 1 => self.providers.keys().next().unwrap().clone(),
+                None => return Err(ConfigError::DefaultMissing),
+            },
+        };
+        let entry = self
+            .providers
+            .get(&selected)
+            .ok_or_else(|| ConfigError::ProviderNotFound(selected.clone()))?;
+
+        let mut api_key = env.vars.get(&entry.api_key_env).cloned();
+        if api_key.is_none()
+            && let Some(path) = &entry.env_file
+        {
+            let text =
+                std::fs::read_to_string(path).map_err(|source| ConfigError::EnvFileRead {
+                    path: path.clone(),
+                    source,
+                })?;
+            api_key = parse_env_file(&text).get(&entry.api_key_env).cloned();
+        }
+        let api_key = api_key.ok_or_else(|| ConfigError::ApiKeyMissing {
+            id: selected.clone(),
+            env_name: entry.api_key_env.clone(),
+        })?;
+
+        Ok(ResolvedProvider {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            kind: entry.kind.clone(),
+            base_url: entry.base_url.clone(),
+            default_model: entry.default_model.clone(),
+            models: entry.models.clone(),
+            timeout: entry.timeout,
+            api_key,
+        })
+    }
+
+    /// 列出所有 provider 已配置的模型；缺少 API Key 的 provider 仍参与列表。
+    pub fn model_choices(&self, env: &Env) -> Vec<ModelChoice> {
+        let mut choices = Vec::new();
+        for (id, entry) in &self.providers {
+            let api_key = self
+                .resolve(Some(id), env)
+                .ok()
+                .map(|resolved| resolved.api_key);
+            for model in &entry.models {
+                choices.push(ModelChoice {
+                    provider: id.clone(),
+                    provider_name: entry.name.clone(),
+                    kind: entry.kind.clone(),
+                    base_url: entry.base_url.clone(),
+                    timeout: entry.timeout,
+                    api_key: api_key.clone(),
+                    default: entry.default_model.as_deref() == Some(model.id.as_str())
+                        || self.defaults.model.as_deref() == Some(model.id.as_str()),
+                    model: model.clone(),
+                });
+            }
+        }
+        choices
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::Env;
+
+    pub(crate) fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("toycode-config-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    pub(crate) fn dev_env(root: &Path) -> Env {
+        Env {
+            cwd: Some(root.to_path_buf()),
+            ..Env::default()
+        }
+    }
+
+    pub(crate) const MULTI: &str = r#"
+default = "local"
+
+[provider.local]
+name = "Local Service"
+base_url = "http://127.0.0.1:11434/v1"
+default_model = "qwen"
+api_key_env = "LOCAL_KEY"
+env_file = ".env"
+
+[[provider.local.models]]
+id = "qwen"
+context_window = 131072
+reasoning = true
+reasoning_effort = "medium"
+
+[[provider.local.models]]
+id = "qwen2.5"
+
+[provider.openai]
+name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+default_model = "gpt-4o-mini"
+api_key_env = "OPENAI_KEY"
+
+[[provider.openai.models]]
+id = "gpt-4o-mini"
+"#;
+}

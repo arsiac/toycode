@@ -1,5 +1,111 @@
 //! 终端 UI：差量渲染，只消费 tc-core 的事件流。
-//! 当前提供事件模型的占位重导出。
 
-/// 事件模型的占位重导出。
+pub mod app;
+pub mod print;
+pub mod render;
+pub mod view;
+
+pub use app::run_tui;
+pub use print::{print_json_events, print_text_events};
 pub use tc_core as core;
+
+use tc_core::AgentMessage;
+
+/// 页脚的附加统计信息。
+#[derive(Debug, Clone, Default)]
+pub struct FooterInfo {
+    /// 上下文窗口大小。
+    pub context_window: u64,
+    /// 当前上下文 token 数。
+    pub context_tokens: u64,
+    /// provider 名称。
+    pub provider: String,
+    /// 模型名称。
+    pub model: String,
+    /// 当前模型是否开启思考。
+    pub reasoning: bool,
+    /// 当前模型的思考等级。
+    pub reasoning_effort: Option<String>,
+    /// 当前 git 分支。
+    pub branch: String,
+}
+
+/// 模型选择器中的一条候选。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelChoiceInfo {
+    /// provider 配置键。
+    pub provider: String,
+    /// provider 展示名称。
+    pub provider_name: String,
+    /// 模型 ID。
+    pub id: String,
+    /// 是否为默认模型。
+    pub default: bool,
+    /// 是否为当前模型。
+    pub current: bool,
+}
+
+/// 产品层发给 TUI 的模型选择器消息。
+pub enum ModelUi {
+    /// 打开选择器。
+    Open {
+        /// 候选列表。
+        choices: Vec<ModelChoiceInfo>,
+        /// 预填的搜索词。
+        search: String,
+        /// 目录刷新状态。
+        status: String,
+    },
+    /// 更新候选列表与刷新状态。
+    Update {
+        /// 候选列表。
+        choices: Vec<ModelChoiceInfo>,
+        /// 目录刷新状态。
+        status: String,
+    },
+}
+
+/// 会话恢复面板中的一条候选会话。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionPreviewInfo {
+    /// 会话 ID，即去掉扩展名的文件名。
+    pub id: String,
+    /// 最后一条消息的时间戳，单位毫秒。
+    pub last_activity_ms: u64,
+    /// 消息条数。
+    pub message_count: usize,
+    /// 工具调用次数。
+    pub tool_count: usize,
+}
+
+/// 产品层发给 TUI 的会话恢复面板消息。
+pub enum ResumeUi {
+    /// 打开抽屉并给出候选会话。
+    Open {
+        /// 可恢复的会话列表。
+        sessions: Vec<SessionPreviewInfo>,
+        /// 加载状态，如跳过的坏文件数量。
+        status: String,
+    },
+    /// 抽屉中选中会话的历史消息，按正常历史样式渲染。
+    Preview {
+        /// 选中会话的消息序列。
+        messages: Vec<AgentMessage>,
+    },
+}
+
+/// 产品层发给 TUI 的会话切换消息。
+pub enum SessionUi {
+    /// 清空 transcript 并显示欢迎语。
+    Reset,
+    /// 用给定历史整体替换 transcript。
+    Loaded(Vec<AgentMessage>),
+}
+
+/// 用户从 TUI 提交的输入，交给产品层处理。
+pub enum UiInput {
+    /// 提交给 Agent 的问题。
+    Prompt(String),
+    /// 斜杠命令或中断。
+    Command(String),
+}

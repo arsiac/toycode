@@ -5,12 +5,17 @@ use std::path::PathBuf;
 
 use tracing::warn;
 
-use crate::config::{self, Env, Profile};
 use crate::instructions::escape_xml;
+use tc_config::{self, Env, Profile};
 
 /// 返回 skills 根目录：dev 用工作区配置目录，release 用 XDG 配置目录。
 pub fn skills_dir(profile: Profile, env: &Env) -> Option<PathBuf> {
-    Some(config::config_dirs(profile, env).into_iter().next()?.join("skills"))
+    Some(
+        tc_config::config_dirs(profile, env)
+            .into_iter()
+            .next()?
+            .join("skills"),
+    )
 }
 
 /// 扫描 skills 目录并渲染 available_skills 索引，空目录返回空串。

@@ -1,12 +1,13 @@
 //! Agent 级事件流：只广播事实，不决定展示方式。
 
+use serde::Serialize;
 use serde_json::Value;
 use tc_ai::{ContentBlock, Role, StopReason, Usage};
 
 use crate::tool::ToolResult;
 
 /// 一次运行的结束原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AgentEndReason {
     /// 正常完成。
     Completed,
@@ -19,7 +20,7 @@ pub enum AgentEndReason {
 }
 
 /// Agent 广播的事件。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum AgentEvent {
     /// 一次运行开始。
     AgentStart,
@@ -90,4 +91,43 @@ pub enum AgentEvent {
     AgentBeforeSettle,
     /// 运行完全空闲。
     AgentSettled,
+    /// 会话压缩完成。
+    Compacted {
+        /// 摘要文本。
+        summary: String,
+    },
+    /// 会话已保存。
+    SessionSaved {
+        /// 会话文件路径；内存会话为空。
+        path: String,
+    },
+    /// 模型已切换。
+    ModelSwitched {
+        /// 新模型标识。
+        model: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_events_serialize_with_stable_shape() {
+        let compacted = AgentEvent::Compacted { summary: "s".into() };
+        assert_eq!(
+            serde_json::to_value(&compacted).unwrap(),
+            serde_json::json!({ "Compacted": { "summary": "s" } })
+        );
+        let saved = AgentEvent::SessionSaved { path: "/tmp/a".into() };
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::json!({ "SessionSaved": { "path": "/tmp/a" } })
+        );
+        let switched = AgentEvent::ModelSwitched { model: "m".into() };
+        assert_eq!(
+            serde_json::to_value(&switched).unwrap(),
+            serde_json::json!({ "ModelSwitched": { "model": "m" } })
+        );
+    }
 }

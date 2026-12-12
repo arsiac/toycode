@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 
 use tc_core::AgentMessage;
 
-use crate::config::{self, Env, Profile};
 use crate::skills;
+use tc_config::{self, Env, Profile};
 
 /// 基础系统提示词：只固定角色与工具使用约定。
-pub const BASE_SYSTEM_PROMPT: &str =
-    "You are a coding agent. Inspect the workspace with the provided tools before changing files, and report progress concisely.";
+pub const BASE_SYSTEM_PROMPT: &str = "You are a coding agent. Inspect the workspace with the provided tools before changing files, and report progress concisely.";
 
 /// 带来源路径的指令文本。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +22,7 @@ pub struct SourceText {
 
 /// 读取用户级 AGENTS.md（XDG 配置目录下）。
 pub fn load_user(profile: Profile, env: &Env) -> Option<SourceText> {
-    let dir = config::config_dirs(profile, env).into_iter().next()?;
+    let dir = tc_config::config_dirs(profile, env).into_iter().next()?;
     read_instruction(&dir.join("AGENTS.md"))
 }
 
@@ -121,7 +120,10 @@ mod tests {
     use super::*;
 
     fn temp_root(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("toycode-instructions-{}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "toycode-instructions-{}-{name}",
+            std::process::id()
+        ))
     }
 
     fn write(path: &Path, text: &str) {

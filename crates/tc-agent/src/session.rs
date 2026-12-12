@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tc_core::AgentMessage;
+use tc_core::model::ContentBlock;
 use thiserror::Error;
 
-use crate::config::{self, Env, Profile};
+use tc_config::{self, Env, Profile};
 
 /// JSONL 中的一条记录。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +38,9 @@ pub enum SessionError {
     /// JSONL 解析失败。
     #[error("failed to parse session JSONL: {0}")]
     Parse(#[from] serde_json::Error),
+    /// 会话中存在重复节点 id。
+    #[error("duplicate session entry id: {0}")]
+    DuplicateId(String),
     /// 文件读写失败。
     #[error("session io error: {0}")]
     Io(#[from] io::Error),
@@ -111,6 +116,11 @@ impl Session {
         Ok(())
     }
 
+    /// 会话是否没有任何消息。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// 当前活动叶节点。
     pub fn leaf(&self) -> Option<&str> {
         self.leaf.as_deref()
@@ -119,6 +129,35 @@ impl Session {
     /// 全部条目。
     pub fn entries(&self) -> &[SessionEntry] {
         &self.entries
+    }
+
+    /// 活动叶节点的时间戳，缺失时回退到最后一条。
+    pub fn last_activity_ms(&self) -> u64 {
+        self.leaf
+            .as_deref()
+            .and_then(|id| self.entries.iter().find(|entry| entry.id == id))
+            .or_else(|| self.entries.last())
+            .map(|entry| entry.timestamp_ms)
+            .unwrap_or_default()
+    }
+
+    /// 活动路径上的消息条数。
+    pub fn message_count(&self) -> usize {
+        self.context().len()
+    }
+
+    /// 活动路径上的工具调用次数。
+    pub fn tool_call_count(&self) -> usize {
+        self.context()
+            .into_iter()
+            .map(|message| match message {
+                AgentMessage::Assistant { content, .. } => content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
+                    .count(),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// 从活动叶回溯到根，返回根在前的消息序列。
@@ -174,15 +213,18 @@ impl Session {
             .filter(|line| !line.trim().is_empty())
             .map(serde_json::from_str)
             .collect::<Result<Vec<SessionEntry>, _>>()?;
+        let mut seen = std::collections::HashSet::new();
+        for entry in &entries {
+            if !seen.insert(entry.id.as_str()) {
+                return Err(SessionError::DuplicateId(entry.id.clone()));
+            }
+        }
         Ok(Self::from_entries(entries))
     }
 
-    /// 写入 JSONL 文件。
+    /// 原子写入 JSONL：复用共享原子写，避免崩溃留下截断文件。
     pub fn save_to(&self, path: &Path) -> Result<(), SessionError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_jsonl()?)?;
+        crate::fsutil::atomic_write(path, &self.to_jsonl()?)?;
         Ok(())
     }
 
@@ -203,7 +245,8 @@ fn new_entry_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{:x}-{:x}", now_ms(), seq)
+    // 加入 pid 与单调递增序号，避免进程重启后同毫秒序号归零导致 id 碰撞。
+    format!("{:x}-{:x}-{:x}", now_ms(), std::process::id(), seq)
 }
 
 fn new_session_file_id() -> String {
@@ -213,10 +256,18 @@ fn new_session_file_id() -> String {
     format!("{}_{}", now_ms(), seq)
 }
 
+/// 会话目录名：项目目录名加绝对路径哈希，避免同名项目互相覆盖。
 fn encode_cwd(cwd: &Path) -> String {
-    let text = cwd.to_string_lossy();
-    let encoded = text.trim_matches('/').replace(['/', '\\'], "_");
-    format!("--{encoded}--")
+    let name = cwd
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".to_owned());
+    let digest = Sha256::digest(cwd.to_string_lossy().as_bytes());
+    let hash: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{name}-{hash}")
 }
 
 /// 会话文件的创建、恢复与列举。
@@ -246,7 +297,7 @@ impl SessionManager {
     /// 按当前 profile 与工作目录构造管理器。
     pub fn new(profile: Profile, env: &Env) -> Self {
         let cwd = env.cwd.clone().unwrap_or_default();
-        let root = config::data_dir(profile, env)
+        let root = tc_config::data_dir(profile, env)
             .join("sessions")
             .join(encode_cwd(&cwd));
         Self {
@@ -255,26 +306,28 @@ impl SessionManager {
         }
     }
 
-    /// 创建新会话；内存管理器不产生文件。
+    /// 创建新会话；只分配路径，待有内容时才落盘。
     pub fn create(&mut self) -> Result<Session, SessionError> {
         let session = Session::new();
         if self.root.as_os_str().is_empty() {
             return Ok(session);
         }
         let path = self.root.join(format!("{}.jsonl", new_session_file_id()));
-        session.save_to(&path)?;
         self.current = Some(path);
         Ok(session)
     }
 
-    /// 恢复最近一次会话，没有则返回空。
+    /// 恢复最近一次非空会话，没有则返回空。
     pub fn continue_recent(&mut self) -> Result<Option<Session>, SessionError> {
-        let Some(path) = self.list()?.into_iter().next_back() else {
-            return Ok(None);
-        };
-        let session = Session::load_from(&path)?;
-        self.current = Some(path);
-        Ok(Some(session))
+        for path in self.list()?.into_iter().rev() {
+            let session = Session::load_from(&path)?;
+            if session.is_empty() {
+                continue;
+            }
+            self.current = Some(path);
+            return Ok(Some(session));
+        }
+        Ok(None)
     }
 
     /// 打开指定路径的会话。
@@ -305,8 +358,11 @@ impl SessionManager {
         Ok(paths)
     }
 
-    /// 保存当前会话；内存管理器不落盘。
+    /// 保存当前会话；空会话不落盘，内存管理器不落盘。
     pub fn save(&self, session: &Session) -> Result<(), SessionError> {
+        if session.is_empty() {
+            return Ok(());
+        }
         match &self.current {
             Some(path) => session.save_to(path),
             None => Ok(()),
@@ -359,6 +415,19 @@ mod tests {
 
     fn user(text: &str) -> AgentMessage {
         AgentMessage::user(text)
+    }
+
+    #[test]
+    fn encode_cwd_uses_project_name_and_path_hash() {
+        let cwd = Path::new("/home/user/my-project");
+        let encoded = encode_cwd(cwd);
+        assert!(encoded.starts_with("my-project-"));
+        assert_eq!(encoded.len(), "my-project-".len() + 16);
+        assert_eq!(encode_cwd(cwd), encoded);
+        assert_ne!(encode_cwd(Path::new("/home/other/my-project")), encoded);
+        let empty = encode_cwd(Path::new(""));
+        assert!(empty.starts_with("root-"));
+        assert_eq!(empty.len(), "root-".len() + 16);
     }
 
     #[test]
@@ -483,6 +552,81 @@ mod tests {
     }
 
     #[test]
+    fn save_to_leaves_no_tmp_files() {
+        let root = temp_root("atomic");
+        let path = root.join("session.jsonl");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut session = Session::new();
+        session.append(user("a"));
+        session.save_to(&path).unwrap();
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        assert_eq!(
+            Session::load_from(&path).unwrap().context(),
+            vec![user("a")]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_to_cleans_stale_tmp_files() {
+        let root = temp_root("stale-tmp");
+        let path = root.join("session.jsonl");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stale = root.join(".session.jsonl.tmp-99999");
+        std::fs::write(&stale, "x").unwrap();
+
+        let mut session = Session::new();
+        session.append(user("a"));
+        session.save_to(&path).unwrap();
+
+        assert!(!stale.exists());
+        assert_eq!(
+            Session::load_from(&path).unwrap().context(),
+            vec![user("a")]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_to_cleans_tmp_on_failure() {
+        let root = temp_root("atomic-fail");
+        let path = root.join("target.jsonl");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&path).unwrap(); // 目标是目录，rename 必失败
+
+        let mut session = Session::new();
+        session.append(user("a"));
+        assert!(session.save_to(&path).is_err());
+
+        let tmp = root.join(format!(".target.jsonl.tmp-{}", std::process::id()));
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_ignores_tmp_files() {
+        let root = temp_root("list-tmp");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".a.jsonl.tmp-1"), "x").unwrap();
+
+        let manager = SessionManager::with_root(root.clone());
+        assert!(manager.list().unwrap().is_empty());
+        assert_eq!(manager.prune(7).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn manager_creates_saves_and_lists() {
         let root = temp_root("saves");
         let _ = std::fs::remove_dir_all(&root);
@@ -499,19 +643,34 @@ mod tests {
     }
 
     #[test]
-    fn manager_continue_recent_restores_last() {
+    fn create_does_not_write_empty_session() {
+        let root = temp_root("empty");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let session = manager.create().unwrap();
+        manager.save(&session).unwrap();
+        assert!(manager.list().unwrap().is_empty());
+        assert!(manager.current_path().is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manager_continue_recent_skips_empty_sessions() {
         let root = temp_root("recent");
         let _ = std::fs::remove_dir_all(&root);
         let mut manager = SessionManager::with_root(root.clone());
-        manager.create().unwrap();
+        let mut first = manager.create().unwrap();
+        first.append(user("first"));
+        manager.save(&first).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        manager.create().unwrap();
+        let empty = manager.create().unwrap();
+        manager.save(&empty).unwrap();
         let paths = manager.list().unwrap();
-        assert_eq!(paths.len(), 2);
+        assert_eq!(paths.len(), 1);
 
         let restored = manager.continue_recent().unwrap().unwrap();
-        assert!(restored.context().is_empty());
-        assert_eq!(manager.current_path(), Some(paths[1].as_path()));
+        assert_eq!(restored.context(), vec![user("first")]);
+        assert_eq!(manager.current_path(), Some(paths[0].as_path()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -530,9 +689,11 @@ mod tests {
         let root = temp_root("prune");
         let _ = std::fs::remove_dir_all(&root);
         let mut manager = SessionManager::with_root(root.clone());
-        manager.create().unwrap();
-        manager.create().unwrap();
-        manager.create().unwrap();
+        for text in ["a", "b", "c"] {
+            let mut session = manager.create().unwrap();
+            session.append(user(text));
+            manager.save(&session).unwrap();
+        }
         let paths = manager.list().unwrap();
         assert_eq!(paths.len(), 3);
 
@@ -553,5 +714,78 @@ mod tests {
     fn prune_ignores_in_memory_manager() {
         let manager = SessionManager::in_memory();
         assert_eq!(manager.prune(7).unwrap(), 0);
+    }
+
+    #[test]
+    fn from_jsonl_rejects_duplicate_ids() {
+        let a = AgentMessage::user("a");
+        let entry = SessionEntry {
+            id: "dup".to_owned(),
+            parent_id: None,
+            message: a,
+            timestamp_ms: 1,
+            is_leaf: false,
+        };
+        let text = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&entry).unwrap(),
+            serde_json::to_string(&entry).unwrap()
+        );
+        assert!(matches!(
+            Session::from_jsonl(&text),
+            Err(SessionError::DuplicateId(id)) if id == "dup"
+        ));
+    }
+
+    #[test]
+    fn entry_id_includes_process_id() {
+        let id = new_entry_id();
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 3, "id should contain time, pid and sequence: {id}");
+        assert_eq!(parts[1], format!("{:x}", std::process::id()));
+    }
+
+    #[test]
+    fn session_stats_read_context_and_tools() {
+        let mut session = Session::new();
+        session.append(user("first question"));
+        session.append(AgentMessage::Assistant {
+            content: vec![
+                ContentBlock::Text {
+                    text: "first answer".into(),
+                },
+                ContentBlock::ToolCall {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::Value::Null,
+                },
+            ],
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+        });
+        session.append(user("last question"));
+
+        assert_eq!(session.message_count(), 3);
+        assert_eq!(session.tool_call_count(), 1);
+        assert!(session.last_activity_ms() > 0);
+    }
+
+    #[test]
+    fn stats_follow_active_leaf() {
+        let mut session = Session::new();
+        session.append(user("discarded branch"));
+        let fork = session.append_child(None, user("kept")).unwrap();
+        session.switch(&fork).unwrap();
+
+        assert_eq!(session.message_count(), 1);
+        assert_eq!(session.tool_call_count(), 0);
+    }
+
+    #[test]
+    fn empty_session_has_no_stats() {
+        let session = Session::new();
+        assert_eq!(session.last_activity_ms(), 0);
+        assert_eq!(session.message_count(), 0);
+        assert_eq!(session.tool_call_count(), 0);
     }
 }

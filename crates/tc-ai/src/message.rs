@@ -95,13 +95,15 @@ impl Usage {
     }
 
     /// 返回全部 token 数之和。
+    /// OpenAI 兼容端点的 input_tokens 已含 cache_read_tokens，重复计入会虚高。
     pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
+        self.input_tokens + self.output_tokens + self.cache_write_tokens
     }
 
     /// 按价格表计算美元成本。
     pub fn cost_usd(&self, prices: &TokenPrices) -> f64 {
-        (self.input_tokens as f64 * prices.input
+        let fresh_input = self.input_tokens.saturating_sub(self.cache_read_tokens);
+        (fresh_input as f64 * prices.input
             + self.output_tokens as f64 * prices.output
             + self.cache_read_tokens as f64 * prices.cache_read
             + self.cache_write_tokens as f64 * prices.cache_write)
@@ -212,11 +214,38 @@ mod tests {
             cache_write: 4.0,
         };
         let cost = usage.cost_usd(&prices);
-        assert!((cost - 6.5).abs() < 1e-9);
+        // input 已含 cache_read，按非缓存部分计价：0.8M×2 + 0.5M×8 + 0.2M×0.5 + 0.1M×4 = 6.1
+        assert!((cost - 6.1).abs() < 1e-9);
         let assistant = AssistantMessage {
             usage,
             ..AssistantMessage::default()
         };
         assert!((assistant.cost_usd(&prices) - cost).abs() < 1e-9);
     }
+
+    #[test]
+    fn total_does_not_double_count_cache_read() {
+        let usage = Usage {
+            input_tokens: 11,
+            output_tokens: 3,
+            cache_read_tokens: 5,
+            cache_write_tokens: 0,
+        };
+        assert_eq!(usage.total(), 14);
+    }
+
+    #[test]
+    fn cost_does_not_double_count_cache_read() {
+        let prices = TokenPrices { input: 1.0, output: 1.0, cache_read: 0.1, cache_write: 1.0 };
+        let usage = Usage {
+            input_tokens: 11,
+            output_tokens: 0,
+            cache_read_tokens: 5,
+            cache_write_tokens: 0,
+        };
+        // 6 个非缓存输入按 1.0，5 个缓存按 0.1。
+        let expected = (6.0 * 1.0 + 5.0 * 0.1) / 1_000_000.0;
+        assert!((usage.cost_usd(&prices) - expected).abs() < 1e-12);
+    }
+
 }

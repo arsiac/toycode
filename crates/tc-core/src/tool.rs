@@ -1,9 +1,11 @@
 //! 工具契约与注册表。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use tc_ai::ToolSpec;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +34,20 @@ impl ToolUpdate {
     }
 }
 
+/// 规范化写目标路径：优先解析为绝对路径，不存在时回退到父目录解析加文件名。
+pub fn normalize_write_target(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    let Some(parent) = path.parent() else {
+        return path.to_owned();
+    };
+    if let Ok(resolved_parent) = std::fs::canonicalize(parent) {
+        return resolved_parent.join(path.file_name().unwrap_or_default());
+    }
+    path.to_owned()
+}
+
 /// 工具审批级别，仅作定义留存。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Approval {
@@ -43,7 +59,7 @@ pub enum Approval {
 }
 
 /// 工具执行结果。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolResult {
     /// 回灌给模型的内容。
     pub content: String,
@@ -105,6 +121,10 @@ pub trait ToolDefinition: Send + Sync {
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Parallel
     }
+    /// 写目标路径，用于同批冲突检测；只读工具返回 None。
+    fn write_target(&self, _arguments: &Value) -> Option<PathBuf> {
+        None
+    }
     /// 渲染调用展示。
     fn render_call(&self, call: &ToolCall) -> String {
         format!("{}({})", call.name, call.arguments)
@@ -135,6 +155,10 @@ pub trait AgentTool: Send + Sync {
     /// 执行模式。
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Parallel
+    }
+    /// 写目标路径，用于同批冲突检测；只读工具返回 None。
+    fn write_target(&self, _arguments: &Value) -> Option<PathBuf> {
+        None
     }
     /// 执行工具，可被取消。
     async fn execute(&self, id: &str, arguments: Value, cancel: CancellationToken) -> ToolResult;
@@ -211,6 +235,10 @@ impl AgentTool for WrappedTool {
 
     fn execution_mode(&self) -> ExecutionMode {
         self.definition.execution_mode()
+    }
+
+    fn write_target(&self, arguments: &Value) -> Option<PathBuf> {
+        self.definition.write_target(arguments)
     }
 
     async fn execute(&self, id: &str, arguments: Value, cancel: CancellationToken) -> ToolResult {

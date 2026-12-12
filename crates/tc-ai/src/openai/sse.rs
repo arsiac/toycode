@@ -1,254 +1,17 @@
-//! OpenAI 兼容 Provider：reqwest bytes_stream + SSE 解析。
-//!
-//! SSE 解析被单独抽成 [`parse_sse`]，可用合成字节流做无网络单测。
+//! OpenAI SSE 字节流解析：分块、线格式与统一事件转换。
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
-use crate::{
-    ContentBlock, ContentDelta, Error, EventStream, LlmMessage, Model, Provider, RequestOptions,
-    Result, Role, StopReason, StreamEvent, ToolSpec, Usage,
-};
+use crate::{ContentBlock, ContentDelta, Error, Result, Role, StopReason, StreamEvent, Usage};
 
-/// 默认请求超时秒数。
-pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
-/// 单行 SSE 最大缓冲字节数。
-const MAX_LINE_BYTES: usize = 1024 * 1024;
-
-/// OpenAI 兼容 HTTP Provider。
-#[derive(Debug, Clone)]
-pub struct OpenAiProvider {
-    base_url: String,
-    api_key: String,
-    client: reqwest::Client,
-    timeout_secs: u64,
-}
-
-impl OpenAiProvider {
-    /// 用 base URL 与 API Key 构造 Provider，超时取默认值。
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
-        Self::with_timeout(base_url, api_key, DEFAULT_TIMEOUT_SECS)
-    }
-
-    /// 用指定超时秒数构造 Provider。
-    pub fn with_timeout(
-        base_url: impl Into<String>,
-        api_key: impl Into<String>,
-        timeout_secs: u64,
-    ) -> Self {
-        Self::with_client_timeout(base_url, api_key, reqwest::Client::new(), timeout_secs)
-    }
-
-    /// 用自定义 HTTP 客户端构造 Provider，超时取默认值。
-    pub fn with_client(
-        base_url: impl Into<String>,
-        api_key: impl Into<String>,
-        client: reqwest::Client,
-    ) -> Self {
-        Self::with_client_timeout(base_url, api_key, client, DEFAULT_TIMEOUT_SECS)
-    }
-
-    /// 用自定义客户端与超时秒数构造 Provider，便于测试或定制连接参数。
-    pub fn with_client_timeout(
-        base_url: impl Into<String>,
-        api_key: impl Into<String>,
-        client: reqwest::Client,
-        timeout_secs: u64,
-    ) -> Self {
-        Self {
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            api_key: api_key.into(),
-            client,
-            timeout_secs,
-        }
-    }
-}
-
-impl Provider for OpenAiProvider {
-    fn id(&self) -> &str {
-        "openai"
-    }
-
-    fn stream<'a>(
-        &'a self,
-        model: &'a Model,
-        messages: &'a [LlmMessage],
-        tools: &'a [ToolSpec],
-        options: &'a RequestOptions,
-        cancel: CancellationToken,
-    ) -> EventStream<'a> {
-        let url = format!("{}/chat/completions", self.base_url);
-        let api_key = self.api_key.clone();
-        let client = self.client.clone();
-        let timeout = Duration::from_secs(self.timeout_secs);
-        let body = build_request(model, messages, tools, options);
-
-        // 在 async move 块里完成请求和状态码检查：stream() 本身不是 async，
-        // 把请求 future 移入流内再 await，可避免 response 被 text() 消费后
-        // 又调用 bytes_stream() 的借用冲突，同时不缓冲整个响应体。
-        let request = async move {
-            let response = client
-                .post(&url)
-                .bearer_auth(&api_key)
-                .json(&body)
-                .timeout(timeout)
-                .send()
-                .await?;
-            let status = response.status();
-            if !status.is_success() {
-                let text = response.text().await.unwrap_or_default();
-                Err(Error::Api {
-                    status: status.as_u16(),
-                    body: text,
-                })
-            } else {
-                Ok::<_, Error>(response)
-            }
-        };
-
-        Box::pin(try_stream! {
-            let response = request.await?;
-            let mut events = Box::pin(parse_sse(response.bytes_stream(), cancel));
-            while let Some(event) = events.next().await {
-                yield event?;
-            }
-        })
-    }
-}
-
-// ------------------------------ 请求构造 ------------------------------
-
-fn build_request(
-    model: &Model,
-    messages: &[LlmMessage],
-    tools: &[ToolSpec],
-    options: &RequestOptions,
-) -> Value {
-    let mut serialized = Vec::with_capacity(messages.len());
-    for message in messages {
-        let mut item = json!({ "role": role_name(message.role) });
-        item["content"] = content_to_value(&message.content, message.role == Role::Assistant);
-
-        if message.role == Role::Assistant {
-            let calls: Vec<Value> = message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    } => Some(json!({
-                        "id": id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": arguments.to_string()
-                        }
-                    })),
-                    _ => None,
-                })
-                .collect();
-            if !calls.is_empty() {
-                item["tool_calls"] = json!(calls);
-            }
-        }
-
-        if let Some(id) = &message.tool_call_id {
-            item["tool_call_id"] = json!(id);
-        }
-        serialized.push(item);
-    }
-
-    let mut body = json!({
-        "model": model.id,
-        "messages": serialized,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-
-    if !tools.is_empty() {
-        body["tools"] = json!(
-            tools
-                .iter()
-                .map(|tool| json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    }
-                }))
-                .collect::<Vec<_>>()
-        );
-    }
-    if let Some(max_tokens) = options.max_tokens {
-        body["max_completion_tokens"] = json!(max_tokens);
-    }
-    if let Some(temperature) = options.temperature {
-        body["temperature"] = json!(temperature);
-    }
-    body
-}
-
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
-}
-
-fn content_to_value(blocks: &[ContentBlock], assistant: bool) -> Value {
-    let texts: Vec<&str> = blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let images: Vec<(&str, &str)> = blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Image { data, mime_type } => Some((data.as_str(), mime_type.as_str())),
-            _ => None,
-        })
-        .collect();
-
-    if images.is_empty() {
-        if texts.is_empty() {
-            // assistant 用 tool_calls 回复时，content 必须为 null
-            if assistant {
-                Value::Null
-            } else {
-                Value::String(String::new())
-            }
-        } else {
-            Value::String(texts.join("\n"))
-        }
-    } else {
-        let mut parts = Vec::with_capacity(texts.len() + images.len());
-        for text in texts {
-            parts.push(json!({ "type": "text", "text": text }));
-        }
-        for (data, mime) in images {
-            parts.push(json!({
-                "type": "image_url",
-                "image_url": { "url": format!("data:{mime};base64,{data}") }
-            }));
-        }
-        Value::Array(parts)
-    }
-}
-
-// ------------------------------ SSE 解析 ------------------------------
+use super::{MAX_LINE_BYTES, clip_response};
 
 #[derive(Default)]
 struct ParseState {
@@ -263,6 +26,7 @@ struct ParseState {
 pub fn parse_sse<S, B, E>(
     input: S,
     cancel: CancellationToken,
+    model: String,
 ) -> impl Stream<Item = Result<StreamEvent>>
 where
     S: Stream<Item = std::result::Result<B, E>> + Send + 'static,
@@ -294,6 +58,13 @@ where
                 let line = String::from_utf8_lossy(&raw);
                 let line = line.trim_end_matches('\n').trim_end_matches('\r');
                 let Some(payload) = line.strip_prefix("data:") else {
+                    if line.trim_start().starts_with('{') {
+                        warn!(
+                            model = %model,
+                            line = %clip_response(line.trim()),
+                            "provider returned non-SSE JSON line"
+                        );
+                    }
                     continue;
                 };
                 let payload = payload.trim();
@@ -312,7 +83,19 @@ where
                     break;
                 }
 
-                let chunk: ChatChunk = serde_json::from_str(payload)?;
+                let chunk: ChatChunk = serde_json::from_str(payload).map_err(|error| {
+                    warn!(
+                        model = %model,
+                        error = %error,
+                        payload = %clip_response(payload),
+                        "failed to parse SSE payload"
+                    );
+                    Error::ParseResponse {
+                        model: model.clone(),
+                        payload: clip_response(payload),
+                        source: error,
+                    }
+                })?;
                 for event in handle_chunk(chunk, &mut state) {
                     yield event;
                 }
@@ -463,18 +246,25 @@ fn handle_chunk(chunk: ChatChunk, state: &mut ParseState) -> Vec<StreamEvent> {
     out
 }
 
-// ------------------------------ 线格式 ------------------------------
+/// 兼容部分兼容端点把缺省字段显式发成 null 的情况。
+fn null_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Deserialize)]
 struct ChatChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     choices: Vec<Choice>,
     usage: Option<OpenAiUsage>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Choice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     delta: Delta,
     finish_reason: Option<String>,
 }
@@ -483,7 +273,7 @@ struct Choice {
 struct Delta {
     content: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_or_default")]
     tool_calls: Vec<DeltaToolCall>,
 }
 
@@ -517,19 +307,20 @@ struct PromptDetails {
     cached_tokens: u64,
 }
 
-// ------------------------------ 测试 ------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
 
     fn events_of(payloads: Vec<String>) -> Vec<StreamEvent> {
         let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> = payloads
             .into_iter()
             .map(|payload| Ok(format!("data: {payload}\n\n").into_bytes()))
             .collect();
-        let stream = parse_sse(futures::stream::iter(chunks), CancellationToken::new());
+        let stream = parse_sse(
+            futures::stream::iter(chunks),
+            CancellationToken::new(),
+            "test/model".to_owned(),
+        );
         futures::executor::block_on(stream.collect::<Vec<_>>())
             .into_iter()
             .map(|result| result.expect("parse ok"))
@@ -537,15 +328,51 @@ mod tests {
     }
 
     #[test]
+    fn parse_error_reports_model_and_payload() {
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
+            vec![Ok(b"data: {\"choices\":\"oops\"}\n\n".to_vec())];
+        let stream = parse_sse(
+            futures::stream::iter(chunks),
+            CancellationToken::new(),
+            "xunfei/spark-x2.6".to_owned(),
+        );
+        let results = futures::executor::block_on(stream.collect::<Vec<_>>());
+        let error = results
+            .into_iter()
+            .find_map(|result| result.err())
+            .expect("parse error expected");
+        let message = error.to_string();
+        assert!(message.contains("xunfei/spark-x2.6"), "{message}");
+        assert!(message.contains("choices"), "{message}");
+        assert!(matches!(error, Error::ParseResponse { .. }));
+    }
+
+    #[test]
+    fn accepts_null_sequence_fields() {
+        let payload = r#"{"choices":[{"delta":{"content":"Hi","reasoning_content":null,"role":null,"tool_calls":null},"finish_reason":null,"index":0,"logprobs":null}],"model":"spark-x2.6","object":"chat.completion.chunk"}"#;
+        let events = events_of(vec![payload.into(), "[DONE]".into()]);
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ContentBlockDelta {
+                    delta: ContentDelta::Text { text },
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hi");
+    }
+
+    #[test]
     fn streams_text_and_usage() {
         let events = events_of(vec![
-            r#"{"choices":[{"delta":{"role":"assistant","content":"Hello"}}]}"#.into(),
+            r#"{"choices":[{"delta":{"content":"Hello"}}]}"#.into(),
             r#"{"choices":[{"delta":{"content":" world"}}]}"#.into(),
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.into(),
             r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":5}}}"#.into(),
             "[DONE]".into(),
         ]);
-
         let text: String = events
             .iter()
             .filter_map(|event| match event {
@@ -593,7 +420,12 @@ mod tests {
         let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
             vec![Ok(bytes[..split].to_vec()), Ok(bytes[split..].to_vec())];
         let events: Vec<StreamEvent> = futures::executor::block_on(
-            parse_sse(futures::stream::iter(chunks), CancellationToken::new()).collect::<Vec<_>>(),
+            parse_sse(
+                futures::stream::iter(chunks),
+                CancellationToken::new(),
+                "test/model".to_owned(),
+            )
+            .collect::<Vec<_>>(),
         )
         .into_iter()
         .map(|event| event.expect("parse ok"))
@@ -718,7 +550,12 @@ mod tests {
         let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
             vec![Ok(vec![b'x'; MAX_LINE_BYTES + 1])];
         let events: Vec<Result<StreamEvent>> = futures::executor::block_on(
-            parse_sse(futures::stream::iter(chunks), CancellationToken::new()).collect::<Vec<_>>(),
+            parse_sse(
+                futures::stream::iter(chunks),
+                CancellationToken::new(),
+                "test/model".to_owned(),
+            )
+            .collect::<Vec<_>>(),
         );
         assert_eq!(events.len(), 2);
         assert!(events[1].as_ref().is_err());
@@ -729,22 +566,5 @@ mod tests {
                 .to_string()
                 .contains("exceeds")
         );
-    }
-
-    #[test]
-    fn request_enables_streaming_usage_and_tools() {
-        let model = Model::new("gpt-4o-mini", "openai");
-        let messages = vec![LlmMessage::user("hello")];
-        let tools = vec![ToolSpec {
-            name: "read".into(),
-            description: "read a file".into(),
-            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
-        }];
-        let body = build_request(&model, &messages, &tools, &RequestOptions::default());
-
-        assert_eq!(body["stream"], json!(true));
-        assert_eq!(body["stream_options"]["include_usage"], json!(true));
-        assert_eq!(body["tools"][0]["function"]["name"], json!("read"));
-        assert_eq!(body["messages"][0]["content"], json!("hello"));
     }
 }

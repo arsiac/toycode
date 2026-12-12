@@ -1,7 +1,8 @@
 //! Agent 循环测试：用假 Provider 与假工具验证工程壳。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,15 +14,61 @@ use tc_ai::{
 };
 use tc_core::{
     AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentTool, ExecutionMode, Extension,
-    ExtensionApi, ExtensionRegistry, HookEvent, Semantics, ToolRegistry, ToolResult, run_agent,
-    run_agent_with_extensions,
+    ExtensionApi, ExtensionRegistry, HookEvent, Semantics, ToolRegistry, ToolResult,
+    normalize_write_target, run_agent, run_agent_with_extensions,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// 记录并发峰值与执行顺序的假写工具，用于验证同批冲突检测。
+struct FakeWriteTool {
+    delay: Duration,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    order: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl AgentTool for FakeWriteTool {
+    fn name(&self) -> &str {
+        "edit"
+    }
+
+    fn description(&self) -> &str {
+        "fake edit tool"
+    }
+
+    fn parameters(&self) -> &Value {
+        static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| json!({"type": "object"}))
+    }
+
+    fn write_target(&self, arguments: &Value) -> Option<PathBuf> {
+        arguments
+            .get("path")?
+            .as_str()
+            .map(|path| normalize_write_target(Path::new(path)))
+    }
+
+    async fn execute(
+        &self,
+        id: &str,
+        _arguments: Value,
+        _cancel: CancellationToken,
+    ) -> ToolResult {
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        self.order.lock().unwrap().push(id.to_owned());
+        tokio::time::sleep(self.delay).await;
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        ToolResult::ok(id.to_owned())
+    }
+}
+
 struct FakeProvider {
     turns: Mutex<VecDeque<Vec<StreamEvent>>>,
     seen: Mutex<Vec<Vec<LlmMessage>>>,
+    specs_seen: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeProvider {
@@ -29,7 +76,12 @@ impl FakeProvider {
         Self {
             turns: Mutex::new(turns.into()),
             seen: Mutex::new(Vec::new()),
+            specs_seen: Mutex::new(Vec::new()),
         }
+    }
+
+    fn specs_seen(&self) -> Vec<Vec<String>> {
+        self.specs_seen.lock().unwrap().clone()
     }
 }
 
@@ -42,11 +94,15 @@ impl Provider for FakeProvider {
         &'a self,
         _model: &'a Model,
         messages: &'a [LlmMessage],
-        _tools: &'a [ToolSpec],
+        tools: &'a [ToolSpec],
         _options: &'a RequestOptions,
         _cancel: CancellationToken,
     ) -> EventStream<'a> {
         self.seen.lock().unwrap().push(messages.to_vec());
+        self.specs_seen
+            .lock()
+            .unwrap()
+            .push(tools.iter().map(|tool| tool.name.clone()).collect());
         let events = self.turns.lock().unwrap().pop_front().unwrap_or_default();
         Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
     }
@@ -547,16 +603,20 @@ impl Extension for BlockEchoExtension {
     }
 
     fn register(&self, api: &mut ExtensionApi) {
-        api.add_hook(HookEvent::ToolCall, Semantics::Gate, Arc::new(|context| {
-            if context
-                .tool_call
-                .as_ref()
-                .is_some_and(|call| call.name == "echo")
-            {
-                return Err("echo denied".to_owned());
-            }
-            Ok(())
-        }));
+        api.add_hook(
+            HookEvent::ToolCall,
+            Semantics::Gate,
+            Arc::new(|context| {
+                if context
+                    .tool_call
+                    .as_ref()
+                    .is_some_and(|call| call.name == "echo")
+                {
+                    return Err("echo denied".to_owned());
+                }
+                Ok(())
+            }),
+        );
     }
 }
 
@@ -662,11 +722,193 @@ async fn extension_injects_system_prompt() {
     let first = seen.first().expect("provider was called");
     assert!(first.iter().any(|message| {
         message.role == Role::System
-            && message.content.iter().any(|block| matches!(
-                block,
-                ContentBlock::Text { text } if text.contains("NOTICE FROM EXTENSION")
-            ))
+            && message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Text { text } if text.contains("NOTICE FROM EXTENSION")
+                )
+            })
     }));
     drop(_steering_tx);
     drop(_follow_tx);
+}
+
+struct ToggleExtension {
+    active: Arc<AtomicBool>,
+}
+
+impl Extension for ToggleExtension {
+    fn name(&self) -> &str {
+        "toggle"
+    }
+
+    fn register(&self, api: &mut ExtensionApi) {
+        let active = Arc::clone(&self.active);
+        api.register_command(
+            "toggle",
+            Arc::new(move |ctx| {
+                let enabled = !active.load(Ordering::SeqCst);
+                active.store(enabled, Ordering::SeqCst);
+                ctx.set_active_tools(if enabled {
+                    Some(vec!["read".to_owned()])
+                } else {
+                    None
+                });
+            }),
+        );
+    }
+}
+
+async fn run_specs_turn(provider: &FakeProvider, extensions: Arc<ExtensionRegistry>) {
+    let mut messages = vec![AgentMessage::user("go")];
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    run_agent_with_extensions(
+        provider,
+        &Model::new("fake", "fake"),
+        &mut messages,
+        extensions,
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn provider_sees_active_toolset_and_restores_it() {
+    let provider = FakeProvider::new(vec![text_turn("one"), text_turn("two"), text_turn("three")]);
+    let mut registry = ToolRegistry::new();
+    for name in ["read", "write", "edit", "bash"] {
+        registry.register(Arc::new(FakeTool {
+            name,
+            mode: ExecutionMode::Parallel,
+            delay: Duration::ZERO,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+    }
+    let mut extensions = ExtensionRegistry::with_tools(registry);
+    extensions.load(&ToggleExtension {
+        active: Arc::new(AtomicBool::new(false)),
+    });
+    let extensions = Arc::new(extensions);
+
+    run_specs_turn(&provider, Arc::clone(&extensions)).await;
+    assert!(extensions.run_command("toggle", ""));
+    run_specs_turn(&provider, Arc::clone(&extensions)).await;
+    assert!(extensions.run_command("toggle", ""));
+    run_specs_turn(&provider, Arc::clone(&extensions)).await;
+
+    let specs = provider.specs_seen();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[0].len(), 4);
+    assert_eq!(specs[1], vec!["read".to_owned()]);
+    assert_eq!(specs[2].len(), 4);
+}
+
+fn write_target_turn(path: &str) -> Vec<StreamEvent> {
+    let mut blocks = tool_call(0, "e1", "edit", json!({"path": path, "old_text": "a", "new_text": "b"}));
+    blocks.extend(tool_call(1, "e2", "edit", json!({"path": path, "old_text": "c", "new_text": "d"})));
+    assistant_turn(blocks, StopReason::ToolUse)
+}
+
+#[tokio::test]
+async fn same_write_target_runs_serially() {
+    let path = "/tmp/toycode-batch-same.txt";
+    let turns = vec![write_target_turn(path), text_turn("done")];
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(FakeWriteTool {
+        delay: Duration::from_millis(40),
+        active: active.clone(),
+        peak: peak.clone(),
+        order: order.clone(),
+    }));
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+    run_agent(
+        &FakeProvider::new(turns),
+        &Model::new("fake", "fake"),
+        &mut messages,
+        Arc::new(registry),
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+    )
+    .await
+    .unwrap();
+    drop(_steering_tx);
+    drop(_follow_tx);
+
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "calls to the same target should run serially");
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["e1".to_owned(), "e2".to_owned()],
+        "results should be fed back in call order"
+    );
+}
+
+#[tokio::test]
+async fn different_write_targets_run_concurrently() {
+    let turns = vec![
+        {
+            let mut blocks = tool_call(
+                0,
+                "e1",
+                "edit",
+                json!({"path": "/tmp/toycode-batch-a.txt"}),
+            );
+            blocks.extend(tool_call(
+                1,
+                "e2",
+                "edit",
+                json!({"path": "/tmp/toycode-batch-b.txt"}),
+            ));
+            assistant_turn(blocks, StopReason::ToolUse)
+        },
+        text_turn("done"),
+    ];
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(FakeWriteTool {
+        delay: Duration::from_millis(40),
+        active: active.clone(),
+        peak: peak.clone(),
+        order: Arc::new(Mutex::new(Vec::new())),
+    }));
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+    run_agent(
+        &FakeProvider::new(turns),
+        &Model::new("fake", "fake"),
+        &mut messages,
+        Arc::new(registry),
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+    )
+    .await
+    .unwrap();
+    drop(_steering_tx);
+    drop(_follow_tx);
+
+    assert_eq!(peak.load(Ordering::SeqCst), 2, "calls to different targets should run concurrently");
 }

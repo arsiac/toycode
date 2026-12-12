@@ -19,6 +19,10 @@ pub struct Model {
     pub context_window: u32,
     /// 最大输出 token 数。
     pub max_output_tokens: u32,
+    /// 是否开启思考。
+    pub reasoning: bool,
+    /// 思考等级，对应 OpenAI 兼容端点的 reasoning_effort。
+    pub reasoning_effort: Option<String>,
 }
 
 impl Model {
@@ -29,8 +33,45 @@ impl Model {
             provider: provider.into(),
             context_window: 128_000,
             max_output_tokens: 16_384,
+            reasoning: true,
+            reasoning_effort: None,
         }
     }
+
+    /// 用完整参数构造模型配置。
+    pub fn with_options(
+        id: impl Into<String>,
+        provider: impl Into<String>,
+        context_window: u32,
+        reasoning: bool,
+        reasoning_effort: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            provider: provider.into(),
+            context_window,
+            max_output_tokens: 16_384,
+            reasoning,
+            reasoning_effort,
+        }
+    }
+}
+
+/// 从 OpenAI 兼容端点发现的模型元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    /// 模型 ID。
+    pub id: String,
+    /// 上下文窗口。
+    pub context_window: u32,
+    /// 是否支持思考。
+    pub reasoning: bool,
+    /// 推荐思考等级。
+    pub reasoning_effort: Option<String>,
+    /// 接口是否显式给出上下文窗口。
+    pub context_window_provided: bool,
+    /// 接口是否显式给出思考能力。
+    pub reasoning_provided: bool,
 }
 
 /// 单次请求的可选参数。

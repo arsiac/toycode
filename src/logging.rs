@@ -12,7 +12,7 @@ use tracing_subscriber::filter::ParseError;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::SubscriberExt;
 
-use crate::config::{Env, LoggingConfig, Profile, cache_dir};
+use tc_config::{Env, LoggingConfig, Profile, cache_dir};
 
 const LOG_DIR: &str = "logs";
 const LOG_FILE: &str = "toycode.log";
@@ -39,15 +39,16 @@ fn build_filter(level: &str) -> Result<EnvFilter, ParseError> {
 fn build_appender(dir: &Path, keep_days: usize) -> Result<RollingFileAppender, LoggingError> {
     RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
+        .filename_prefix(LOG_FILE)
         .max_log_files(keep_days)
-        .build(dir.join(LOG_FILE))
+        .build(dir)
         .map_err(|error| io::Error::other(error.to_string()).into())
 }
 
 /// 初始化全局 tracing 订阅者，返回的 guard 需保持存活以刷新日志。
 pub fn init(env: &Env, logging: &LoggingConfig) -> Result<WorkerGuard, LoggingError> {
     let dir: PathBuf = cache_dir(Profile::current(), env).join(LOG_DIR);
-    std::fs::create_dir_all(dir.join(LOG_FILE))?;
+    std::fs::create_dir_all(&dir)?;
     let appender = build_appender(&dir, logging.keep_days)?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = build_filter(&logging.level)?;
@@ -83,7 +84,15 @@ mod tests {
         };
 
         let guard = init(&env, &config).expect("init ok");
-        assert!(root.join(".dev/cache/logs/toycode.log").is_dir());
+        let logs = root.join(".dev/cache/logs");
+        assert!(logs.is_dir());
+        assert!(!logs.join(LOG_FILE).exists());
+        assert!(
+            std::fs::read_dir(&logs)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(LOG_FILE))
+        );
         drop(guard);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -93,22 +102,21 @@ mod tests {
         let root = std::env::temp_dir().join(format!("toycode-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join(".dev/cache/logs");
-        let log_dir = dir.join(LOG_FILE);
-        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         for day in 1..=7 {
-            std::fs::write(log_dir.join(format!("2020-01-{day:02}")), b"old").unwrap();
+            std::fs::write(dir.join(format!("{LOG_FILE}.2020-01-{day:02}")), b"old").unwrap();
         }
 
         let _appender = build_appender(&dir, 3).expect("appender ok");
 
-        let remaining: Vec<_> = std::fs::read_dir(&log_dir)
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_file())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("2020-01-"))
             .collect();
         assert!(
             remaining.len() <= 3,
-            "expected at most 3 files after pruning, got {}",
+            "expected at most 3 old log files after pruning, got {}",
             remaining.len()
         );
         let _ = std::fs::remove_dir_all(&root);

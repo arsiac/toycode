@@ -13,6 +13,18 @@ pub enum Error {
     #[error("failed to parse response: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// SSE 数据块解析失败，携带模型与响应片段。
+    #[error("failed to parse {model} response: {source} (payload: {payload})")]
+    ParseResponse {
+        /// 请求的 provider 与模型。
+        model: String,
+        /// 截断后的响应片段。
+        payload: String,
+        /// JSON 解析错误。
+        #[source]
+        source: serde_json::Error,
+    },
+
     /// API 返回错误状态码。
     #[error("API returned {status}: {body}")]
     Api {

@@ -19,5 +19,5 @@ pub use message::{AgentMessage, convert_to_llm};
 pub use tc_ai as model;
 pub use tool::{
     AgentTool, Approval, ExecutionMode, ToolCall, ToolDefinition, ToolRegistry, ToolResult,
-    ToolUpdate, wrap_tool_definition,
+    ToolUpdate, normalize_write_target, wrap_tool_definition,
 };

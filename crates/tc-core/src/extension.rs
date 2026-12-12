@@ -435,12 +435,20 @@ mod tests {
                 name: "extra",
                 calls: Arc::new(AtomicUsize::new(0)),
             }));
-            api.add_hook(HookEvent::ToolCall, Semantics::Gate, Arc::new(|context| {
-                if context.tool_call.as_ref().is_some_and(|call| call.name == "deny") {
-                    return Err("denied".to_owned());
-                }
-                Ok(())
-            }));
+            api.add_hook(
+                HookEvent::ToolCall,
+                Semantics::Gate,
+                Arc::new(|context| {
+                    if context
+                        .tool_call
+                        .as_ref()
+                        .is_some_and(|call| call.name == "deny")
+                    {
+                        return Err("denied".to_owned());
+                    }
+                    Ok(())
+                }),
+            );
         }
     }
 
@@ -506,10 +514,14 @@ mod tests {
         }
 
         fn register(&self, api: &mut ExtensionApi) {
-            api.add_hook(HookEvent::Context, Semantics::LastOverride, Arc::new(|context| {
-                context.system_prompt = "A".to_owned();
-                Ok(())
-            }));
+            api.add_hook(
+                HookEvent::Context,
+                Semantics::LastOverride,
+                Arc::new(|context| {
+                    context.system_prompt = "A".to_owned();
+                    Ok(())
+                }),
+            );
         }
     }
 
@@ -521,10 +533,14 @@ mod tests {
         }
 
         fn register(&self, api: &mut ExtensionApi) {
-            api.add_hook(HookEvent::Context, Semantics::LastOverride, Arc::new(|context| {
-                context.system_prompt = "B".to_owned();
-                Ok(())
-            }));
+            api.add_hook(
+                HookEvent::Context,
+                Semantics::LastOverride,
+                Arc::new(|context| {
+                    context.system_prompt = "B".to_owned();
+                    Ok(())
+                }),
+            );
         }
     }
 
@@ -534,7 +550,11 @@ mod tests {
         registry.load(&LastA);
         registry.load(&LastB);
         let mut context = HookContext::new(HookEvent::Context);
-        assert!(registry.run_hooks(HookEvent::Context, &mut context).is_empty());
+        assert!(
+            registry
+                .run_hooks(HookEvent::Context, &mut context)
+                .is_empty()
+        );
         assert_eq!(context.system_prompt, "B");
     }
 
@@ -546,13 +566,19 @@ mod tests {
         }
 
         fn register(&self, api: &mut ExtensionApi) {
-            api.add_hook(HookEvent::Context, Semantics::InPlace, Arc::new(|_| {
-                Err("first".to_owned())
-            }));
-            api.add_hook(HookEvent::Context, Semantics::Notification, Arc::new(|context| {
-                context.system_prompt = "after".to_owned();
-                Ok(())
-            }));
+            api.add_hook(
+                HookEvent::Context,
+                Semantics::InPlace,
+                Arc::new(|_| Err("first".to_owned())),
+            );
+            api.add_hook(
+                HookEvent::Context,
+                Semantics::Notification,
+                Arc::new(|context| {
+                    context.system_prompt = "after".to_owned();
+                    Ok(())
+                }),
+            );
         }
     }
 

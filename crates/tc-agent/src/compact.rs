@@ -38,6 +38,9 @@ pub enum CompactError {
     /// Provider 调用失败。
     #[error("provider error: {0}")]
     Provider(#[from] Error),
+    /// 压缩被用户取消。
+    #[error("compaction cancelled")]
+    Cancelled,
 }
 
 /// 调用 Provider 生成交接摘要。
@@ -46,6 +49,7 @@ pub async fn compact(
     model: &Model,
     messages: &[AgentMessage],
     previous: Option<&str>,
+    cancel: CancellationToken,
 ) -> Result<String, CompactError> {
     debug!(
         model = %model.id,
@@ -72,10 +76,16 @@ pub async fn compact(
         &llm_messages,
         &[],
         &request_options,
-        CancellationToken::new(),
+        cancel.clone(),
     ));
     let mut summary = String::new();
-    while let Some(event) = stream.next().await {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CompactError::Cancelled);
+        }
+        let Some(event) = stream.next().await else {
+            break;
+        };
         let event = event?;
         if let StreamEvent::ContentBlockDelta {
             delta: ContentDelta::Text { text },
@@ -85,7 +95,10 @@ pub async fn compact(
             summary.push_str(&text);
         }
     }
-    debug!(chars = summary.chars().count(), "compaction summary generated");
+    debug!(
+        chars = summary.chars().count(),
+        "compaction summary generated"
+    );
     Ok(summary)
 }
 
@@ -128,7 +141,9 @@ mod tests {
                 .write()
                 .expect("seen lock poisoned")
                 .push(messages.to_vec());
-            Box::pin(futures::stream::iter(self.events.clone().into_iter().map(Ok)))
+            Box::pin(futures::stream::iter(
+                self.events.clone().into_iter().map(Ok),
+            ))
         }
     }
 
@@ -160,7 +175,7 @@ mod tests {
             text_delta("Ship feature"),
             StreamEvent::MessageStop,
         ]);
-        let summary = compact(&provider, &Model::new("m", "fake"), &[], None)
+        let summary = compact(&provider, &Model::new("m", "fake"), &[], None, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(summary, "## Goal\nShip feature");
@@ -179,6 +194,7 @@ mod tests {
             &Model::new("m", "fake"),
             &messages,
             Some("old summary"),
+            CancellationToken::new(),
         )
         .await
         .unwrap();

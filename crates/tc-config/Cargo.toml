@@ -1,0 +1,13 @@
+[package]
+name = "tc-config"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+dirs.workspace = true
+thiserror.workspace = true
