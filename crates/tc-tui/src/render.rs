@@ -9,7 +9,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use serde_json::Value;
 
-use crate::view::{Entry, MAX_COMPLETION_VISIBLE, MAX_MODEL_VISIBLE, ScrollState, ViewState};
+use crate::view::{
+    Entry, MAX_COMPLETION_VISIBLE, MAX_MODEL_VISIBLE, ScrollState, Selection, SelectionPoint,
+    ViewState,
+};
 
 /// 绘制一帧。
 pub fn draw(frame: &mut Frame, view: &mut ViewState) {
@@ -55,7 +58,10 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
 
     let text_width = history_area.width;
     // 抽屉打开时 preview_entries 替代 transcript，但始终用同一套历史渲染，保留背景与颜色。
-    let lines = build_lines(view, text_width as usize);
+    let mut lines = build_lines(view, text_width as usize);
+    if let Some(selection) = view.selection {
+        highlight_selection(&mut lines, selection);
+    }
     let total_lines = lines.len();
     let visible = history_area.height as usize;
     let max_scroll = total_lines.saturating_sub(visible);
@@ -64,6 +70,8 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         ScrollState::Fixed(n) => n.min(max_scroll),
     };
     view.viewport = (history_area.width, history_area.height);
+    view.history_origin = (history_area.x, history_area.y);
+    view.history_max_scroll = max_scroll;
     view.scroll_offset = offset;
     if matches!(view.scroll, ScrollState::Fixed(_)) && offset >= max_scroll {
         view.scroll = ScrollState::Follow;
@@ -715,6 +723,137 @@ fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
 }
 
+/// 显示列映射到字符索引；宽字符占两列，取覆盖该列的字符起点。
+fn column_to_char_index(text: &str, column: u16) -> usize {
+    let target = column as usize;
+    let mut used = 0usize;
+    for (index, ch) in text.char_indices() {
+        if used >= target {
+            return index;
+        }
+        used += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    text.len()
+}
+
+/// 把行的多个 span 拼成一条纯文本，供选择提取。
+fn line_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|span| span.content.as_ref()).collect()
+}
+
+/// 规范化选择起止点，保证 anchor 在 focus 之前。
+fn ordered_selection(selection: Selection) -> (SelectionPoint, SelectionPoint) {
+    let a = (selection.anchor.line, selection.anchor.column);
+    let b = (selection.focus.line, selection.focus.column);
+    if a <= b {
+        (selection.anchor, selection.focus)
+    } else {
+        (selection.focus, selection.anchor)
+    }
+}
+
+/// 提取当前选择区文本；无选择或超出可见行时返回 `None`。
+pub(crate) fn selection_text(view: &ViewState) -> Option<String> {
+    let selection = view.selection?;
+    let (start, end) = ordered_selection(selection);
+    let lines = build_lines(view, view.viewport.0 as usize);
+    let mut result = Vec::new();
+    for line_index in start.line..=end.line {
+        let line = lines.get(line_index)?;
+        let text = line_text(line);
+        let from = if line_index == start.line {
+            column_to_char_index(&text, start.column)
+        } else {
+            0
+        };
+        let to = if line_index == end.line {
+            column_to_char_index(&text, end.column)
+        } else {
+            text.len()
+        };
+        result.push(text[from..to].trim_end().to_owned());
+    }
+    Some(result.join("\n").trim().to_owned())
+}
+
+/// 在渲染行上给选择区加反显样式。
+pub(crate) fn highlight_selection(lines: &mut [Line<'static>], selection: Selection) {
+    let (start, end) = ordered_selection(selection);
+    for line_index in start.line..=end.line {
+        let Some(line) = lines.get_mut(line_index) else {
+            break;
+        };
+        let text = line_text(line);
+        let from = if line_index == start.line {
+            column_to_char_index(&text, start.column)
+        } else {
+            0
+        };
+        let to = if line_index == end.line {
+            column_to_char_index(&text, end.column)
+        } else {
+            text.len()
+        };
+        if from >= to {
+            continue;
+        }
+        let style = line.spans.first().map_or(Style::default(), |span| span.style);
+        let prefix = text[..from].to_owned();
+        let middle = text[from..to].to_owned();
+        let suffix = text[to..].to_owned();
+        let mut spans = Vec::new();
+        if !prefix.is_empty() {
+            spans.push(Span::styled(prefix, style));
+        }
+        if !middle.is_empty() {
+            spans.push(Span::styled(middle, style.add_modifier(Modifier::REVERSED)));
+        }
+        if !suffix.is_empty() {
+            spans.push(Span::styled(suffix, style));
+        }
+        line.spans = spans;
+    }
+}
+
+/// 双击时按词边界选取：从点击列向两侧扩展到非字母数字边界。
+pub(crate) fn word_selection_at(view: &ViewState, point: SelectionPoint) -> Option<Selection> {
+    let lines = build_lines(view, view.viewport.0 as usize);
+    let text = line_text(lines.get(point.line)?);
+    let mut index = column_to_char_index(&text, point.column);
+    if index >= text.len() {
+        index = text.char_indices().last().map_or(0, |(index, _)| index);
+    }
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut start = chars
+        .iter()
+        .position(|&(i, _)| i == index)
+        .unwrap_or(chars.len());
+    let mut end = start;
+    if !chars.get(start).is_some_and(|&(_, ch)| is_word(ch)) {
+        end = (start + 1).min(chars.len());
+    } else {
+        while start > 0 && is_word(chars[start - 1].1) {
+            start -= 1;
+        }
+        while end < chars.len() && is_word(chars[end].1) {
+            end += 1;
+        }
+    }
+    let start_col = display_width(&text[..chars.get(start).map_or(text.len(), |&(i, _)| i)]) as u16;
+    let end_col = display_width(&text[..chars.get(end).map_or(text.len(), |&(i, _)| i)]) as u16;
+    Some(Selection {
+        anchor: SelectionPoint {
+            line: point.line,
+            column: start_col,
+        },
+        focus: SelectionPoint {
+            line: point.line,
+            column: end_col,
+        },
+    })
+}
+
 fn compact_tokens(count: u64) -> String {
     if count < 1000 {
         count.to_string()
@@ -1332,6 +1471,65 @@ mod tests {
         let text = compact_arguments(&args);
         assert_eq!(text.split_whitespace().count(), 3);
         assert!(text.contains("flag="));
+    }
+
+    #[test]
+    fn selection_text_extracts_range_including_cjk() {
+        let mut view = ViewState::new("/work", true);
+        view.viewport = (80, 20);
+        view.entries.clear();
+        view.entries.push(Entry::Assistant("hello 你好 world".to_owned()));
+        let lines = build_lines(&view, 80);
+        let text = line_text(&lines[0]);
+        let start_col = display_width(&text[..column_to_char_index(&text, 2)]) as u16;
+        let end_col = display_width(&text[..column_to_char_index(&text, 11)]) as u16;
+        view.selection = Some(Selection {
+            anchor: SelectionPoint { line: 0, column: start_col },
+            focus: SelectionPoint { line: 0, column: end_col },
+        });
+        let selected = selection_text(&view).expect("selection text");
+        assert!(selected.contains("你好"), "selection should contain CJK: {selected}");
+    }
+
+    #[test]
+    fn selection_text_returns_none_without_selection() {
+        let view = ViewState::new("/work", true);
+        assert!(selection_text(&view).is_none());
+    }
+
+    #[test]
+    fn highlight_selection_applies_reversed() {
+        let mut view = ViewState::new("/work", true);
+        view.entries.clear();
+        view.entries.push(Entry::Assistant("abcdef".to_owned()));
+        let mut lines = build_lines(&view, 80);
+        // 助手行带两个空格前缀，列 4..6 对应文本 "cd"。
+        let selection = Selection {
+            anchor: SelectionPoint { line: 0, column: 4 },
+            focus: SelectionPoint { line: 0, column: 6 },
+        };
+        highlight_selection(&mut lines, selection);
+        let reversed: String = lines[0]
+            .spans
+            .iter()
+            .filter(|span| span.style.add_modifier(Modifier::REVERSED) == span.style)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(reversed, "cd", "selection range should be reversed");
+    }
+
+    #[test]
+    fn word_selection_at_picks_word() {
+        let mut view = ViewState::new("/work", true);
+        view.viewport = (80, 20);
+        view.entries.clear();
+        view.entries.push(Entry::Assistant("hello world".to_owned()));
+        let selection = word_selection_at(&view, SelectionPoint { line: 0, column: 2 }).expect("word");
+        let lines = build_lines(&view, 80);
+        let text = line_text(&lines[0]);
+        let from = column_to_char_index(&text, selection.anchor.column);
+        let to = column_to_char_index(&text, selection.focus.column);
+        assert_eq!(&text[from..to], "hello");
     }
 
     #[test]

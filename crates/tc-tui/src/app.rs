@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
@@ -21,7 +22,9 @@ use crate::ModelUi;
 use crate::ResumeUi;
 use crate::SessionUi;
 use crate::UiInput;
+use crate::clipboard;
 use crate::render;
+use crate::selection::{Gesture, SelectionGesture};
 use crate::view::ViewState;
 
 /// 启动 TUI 事件循环，Ctrl+D 退出。
@@ -55,6 +58,10 @@ pub async fn run_tui(
     let mut view = ViewState::new(cwd, show_thinking);
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut scroll_tick = tokio::time::interval(Duration::from_millis(50));
+    let mut gesture = SelectionGesture::new();
+    // 拖拽期间边缘自动滚动的方向与指针位置。
+    let mut auto_scroll: Option<(i8, u16, u16)> = None;
     let mut result = Ok(());
 
     loop {
@@ -85,11 +92,7 @@ pub async fn run_tui(
                         }
                     }
                 }
-                Ok(Event::Mouse(mouse)) => match mouse.kind {
-                    MouseEventKind::ScrollUp => view.scroll_history_wheel(true),
-                    MouseEventKind::ScrollDown => view.scroll_history_wheel(false),
-                    _ => {}
-                },
+                Ok(Event::Mouse(mouse)) => handle_mouse(mouse, &mut view, &mut gesture, &mut auto_scroll),
                 Ok(Event::Paste(text)) => handle_paste(&text, &mut view),
                 _ => {}
             },
@@ -98,6 +101,13 @@ pub async fn run_tui(
                     break;
                 }
             },
+            _ = scroll_tick.tick() => {
+                if let Some((direction, column, row)) = auto_scroll
+                    && view.scroll_selection(direction as isize)
+                {
+                    view.update_selection_focus_clamped(column, row);
+                }
+            }
             _ = tick.tick() => {
                 if let Err(error) = terminal.draw(|frame| render::draw(frame, &mut view)) {
                     result = Err(error);
@@ -125,6 +135,75 @@ fn handle_paste(text: &str, view: &mut ViewState) {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     view.textarea.insert_str(&normalized);
     view.update_completion();
+}
+
+/// 处理鼠标事件：滚轮滚动，左键拖拽/多击选择并复制。
+fn handle_mouse(
+    mouse: MouseEvent,
+    view: &mut ViewState,
+    gesture: &mut SelectionGesture,
+    auto_scroll: &mut Option<(i8, u16, u16)>,
+) {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            view.scroll_history_wheel(true);
+            return;
+        }
+        MouseEventKind::ScrollDown => {
+            view.scroll_history_wheel(false);
+            return;
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if view.resume_selector.is_none() && view.model_selector.is_none() {
+                view.begin_selection(mouse.column, mouse.row);
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if view.selection.is_some() {
+                view.update_selection_focus_clamped(mouse.column, mouse.row);
+                let direction = view.edge_direction(mouse.row);
+                *auto_scroll = (direction != 0).then_some((direction, mouse.column, mouse.row));
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let now = std::time::Instant::now();
+            let detected = gesture.feed(mouse, now);
+            *auto_scroll = None;
+            match detected {
+                Gesture::DragRelease => {
+                    copy_selection_or_last(view);
+                }
+                Gesture::MultiClick { column, row, .. } => {
+                    if let Some(point) = view.point_from_screen(column, row)
+                        && let Some(selection) = render::word_selection_at(view, point)
+                    {
+                        view.selection = Some(selection);
+                    }
+                    copy_selection_or_last(view);
+                }
+                Gesture::None => {}
+            }
+            // 手势状态机在 Down/Drag 阶段已通过 feed 更新，这里再喂一次 Up 以完成判定。
+        }
+        _ => {}
+    }
+    // Down/Drag 阶段同样需要喂入手势状态机。
+    if matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)) {
+        gesture.feed(mouse, std::time::Instant::now());
+    }
+}
+
+/// 复制选中文本，无选择时复制最后一条助手消息，并给出状态提示。
+fn copy_selection_or_last(view: &mut ViewState) {
+    let text = render::selection_text(view)
+        .or_else(|| view.last_assistant_text().map(str::to_owned));
+    let Some(text) = text else {
+        return;
+    };
+    match clipboard::copy_to_clipboard(&text) {
+        Ok(()) => view.set_notice("Copied"),
+        Err(_) => view.set_notice("Clipboard unavailable"),
+    }
 }
 
 /// Ctrl+C 级联处理：先清空输入，再中断 agent，最后双击退出。
@@ -189,6 +268,11 @@ fn handle_key(
     match key.code {
         KeyCode::Char('c') if control => return Ok(handle_ctrl_c(view, input)),
         KeyCode::Char('d') if control => return Ok(handle_ctrl_d(view)),
+        KeyCode::Char('x') if control => {
+            copy_selection_or_last(view);
+            view.clear_selection();
+            return Ok(false);
+        }
         KeyCode::Char('e') if control => {
             view.toggle_expand();
             return Ok(false);

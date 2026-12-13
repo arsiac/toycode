@@ -1,8 +1,10 @@
 //! 终端 UI：差量渲染，只消费 tc-core 的事件流。
 
 pub mod app;
+pub mod clipboard;
 pub mod print;
 pub mod render;
+pub mod selection;
 pub mod view;
 
 pub use app::run_tui;

@@ -17,3 +17,4 @@ ratatui.workspace = true
 unicode-width.workspace = true
 crossterm.workspace = true
 ratatui-textarea = "0.9.5"
+base64.workspace = true

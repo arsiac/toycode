@@ -325,6 +325,24 @@ pub enum Entry {
     },
 }
 
+/// 历史区文本选择中的一点：内容为 `build_lines` 产出行的索引，列为行内显示列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionPoint {
+    /// 内容行索引。
+    pub line: usize,
+    /// 行内显示列（从 0 开始）。
+    pub column: u16,
+}
+
+/// 历史区文本选择区，锚点与焦点均为内容坐标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    /// 选择起点。
+    pub anchor: SelectionPoint,
+    /// 选择终点。
+    pub focus: SelectionPoint,
+}
+
 /// 可渲染的完整视图状态。
 pub struct ViewState {
     pub(crate) entries: Vec<Entry>,
@@ -361,6 +379,12 @@ pub struct ViewState {
     /// 最近一帧实际使用的行偏移，由渲染层写回。
     pub(crate) scroll_offset: usize,
     pub(crate) viewport: (u16, u16),
+    /// 最近一帧历史区的左上角屏幕坐标，由渲染层写回。
+    pub(crate) history_origin: (u16, u16),
+    /// 最近一帧历史区的最大滚动行数，由渲染层写回。
+    pub(crate) history_max_scroll: usize,
+    /// 历史区文本选择；仅在抽屉关闭时可建立。
+    pub(crate) selection: Option<Selection>,
 }
 
 /// 把历史消息转换为可渲染条目，返回最近一次非零用量。
@@ -504,6 +528,9 @@ impl ViewState {
             scroll: ScrollState::Follow,
             scroll_offset: 0,
             viewport: (80, 24),
+            history_origin: (0, 0),
+            history_max_scroll: 0,
+            selection: None,
         };
         view.entries.push(Entry::Help(WELCOME_TEXT.to_owned()));
         view
@@ -537,6 +564,105 @@ impl ViewState {
     /// 清除状态栏瞬时提示。
     pub fn clear_notice(&mut self) {
         self.notice = None;
+    }
+
+    /// 以屏幕绝对坐标建立选择锚点；抽屉打开或坐标不在历史区内时不建立。
+    pub(crate) fn begin_selection(&mut self, column: u16, row: u16) -> bool {
+        if self.preview_entries.is_some() {
+            self.selection = None;
+            return false;
+        }
+        let Some(point) = self.point_from_screen(column, row) else {
+            return false;
+        };
+        self.selection = Some(Selection {
+            anchor: point,
+            focus: point,
+        });
+        true
+    }
+
+    /// 清除历史区文本选择。
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// 取最后一条助手消息文本，用于无选择时的复制。
+    pub(crate) fn last_assistant_text(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant(text) => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// 屏幕绝对坐标转内容坐标；不在历史区内返回 `None`。
+    pub(crate) fn point_from_screen(&self, column: u16, row: u16) -> Option<SelectionPoint> {
+        let (origin_x, origin_y) = self.history_origin;
+        let (width, height) = self.viewport;
+        let rel_x = column.checked_sub(origin_x)?;
+        let rel_y = row.checked_sub(origin_y)?;
+        if rel_x >= width || rel_y >= height {
+            return None;
+        }
+        Some(SelectionPoint {
+            line: self.scroll_offset + rel_y as usize,
+            column: rel_x,
+        })
+    }
+
+    /// 屏幕绝对坐标转内容坐标，但把越界部分夹到历史区内；用于拖拽越过边界时延伸选择。
+    pub(crate) fn clamped_point_from_screen(&self, column: u16, row: u16) -> Option<SelectionPoint> {
+        let (origin_x, origin_y) = self.history_origin;
+        let (width, height) = self.viewport;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let rel_x = column.saturating_sub(origin_x).min(width - 1);
+        let rel_y = row.saturating_sub(origin_y).min(height - 1);
+        Some(SelectionPoint {
+            line: self.scroll_offset + rel_y as usize,
+            column: rel_x,
+        })
+    }
+
+    /// 更新选择焦点，坐标越界时夹到历史区内。
+    pub(crate) fn update_selection_focus_clamped(&mut self, column: u16, row: u16) {
+        let Some(point) = self.clamped_point_from_screen(column, row) else {
+            return;
+        };
+        if let Some(selection) = self.selection.as_mut() {
+            selection.focus = point;
+        }
+    }
+
+    /// 指针相对历史区可见上下缘的方向：-1 顶缘、0 区内、1 底缘。
+    pub(crate) fn edge_direction(&self, row: u16) -> i8 {
+        let (_, origin_y) = self.history_origin;
+        let bottom = origin_y + self.viewport.1.saturating_sub(1);
+        if row <= origin_y {
+            -1
+        } else if row >= bottom {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// 选择滚动一行，返回是否实际移动。
+    pub(crate) fn scroll_selection(&mut self, delta: isize) -> bool {
+        let before = self.scroll_offset;
+        let next = (before as isize + delta).max(0) as usize;
+        let next = next.min(self.history_max_scroll);
+        if next == before {
+            return false;
+        }
+        self.scroll_offset = next;
+        self.scroll = if next >= self.history_max_scroll {
+            ScrollState::Follow
+        } else {
+            ScrollState::Fixed(next)
+        };
+        true
     }
 
     /// 更新运行中排队消息列表。
@@ -1478,5 +1604,63 @@ mod tests {
         view.apply_session_ui(SessionUi::Reset);
         assert_eq!(view.entries.len(), 1);
         assert!(matches!(&view.entries[0], Entry::Help(text) if text == WELCOME_TEXT));
+    }
+
+    #[test]
+    fn selection_point_from_screen_maps_to_content() {
+        let mut view = ViewState::new("/work", true);
+        view.history_origin = (2, 3);
+        view.viewport = (80, 20);
+        view.scroll_offset = 5;
+        let point = view.point_from_screen(12, 10).expect("point");
+        assert_eq!(point.line, 5 + 7);
+        assert_eq!(point.column, 10);
+        assert!(view.point_from_screen(1, 10).is_none());
+        assert!(view.point_from_screen(2, 3 + 20).is_none());
+    }
+
+    #[test]
+    fn edge_direction_detects_borders() {
+        let mut view = ViewState::new("/work", true);
+        view.history_origin = (0, 1);
+        view.viewport = (80, 10);
+        assert_eq!(view.edge_direction(1), -1);
+        assert_eq!(view.edge_direction(5), 0);
+        assert_eq!(view.edge_direction(10), 1);
+    }
+
+    #[test]
+    fn scroll_selection_clamps_to_max() {
+        let mut view = ViewState::new("/work", true);
+        view.history_max_scroll = 4;
+        view.scroll_offset = 4;
+        assert!(!view.scroll_selection(1), "at bottom should not move");
+        assert!(view.scroll_selection(-1));
+        assert_eq!(view.scroll_offset, 3);
+        view.scroll_offset = 0;
+        assert!(!view.scroll_selection(-1), "at top should not move");
+    }
+
+    #[test]
+    fn begin_selection_refuses_in_drawer() {
+        let mut view = ViewState::new("/work", true);
+        view.history_origin = (0, 0);
+        view.viewport = (80, 20);
+        view.preview_entries = Some(vec![Entry::Assistant("preview".to_owned())]);
+        assert!(!view.begin_selection(4, 4));
+        assert!(view.selection.is_none());
+        view.preview_entries = None;
+        assert!(view.begin_selection(4, 4));
+        assert!(view.selection.is_some());
+    }
+
+    #[test]
+    fn last_assistant_text_returns_most_recent() {
+        let mut view = ViewState::new("/work", true);
+        view.push_info("info");
+        assert!(view.last_assistant_text().is_none());
+        view.entries.push(Entry::Assistant("first".to_owned()));
+        view.entries.push(Entry::Assistant("second".to_owned()));
+        assert_eq!(view.last_assistant_text(), Some("second"));
     }
 }
