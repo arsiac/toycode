@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  BINARY_NAME: toycode
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_os: linux
+            artifact_arch: amd64
+            ext: ""
+            glibc: 2.17
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact_os: linux
+            artifact_arch: arm64
+            ext: ""
+            glibc: 2.17
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact_os: darwin
+            artifact_arch: amd64
+            ext: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact_os: darwin
+            artifact_arch: aarch64
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_os: windows
+            artifact_arch: amd64
+            ext: ".exe"
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            artifact_os: windows
+            artifact_arch: arm64
+            ext: ".exe"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: |
+          pipx install cargo-zigbuild
+          # runner 的 pipx 装在 /opt/pipx，venv 不在 PATH，cargo-zigbuild 自己找不到 zig，
+          # 故显式指定 venv 内的 zig；都落空时回退到 python3 -m ziglang。
+          ZIG_BIN=$(ls /opt/pipx/venvs/cargo-zigbuild/lib/python*/site-packages/ziglang/zig 2>/dev/null || \
+                    ls "$HOME/.local/pipx/venvs/cargo-zigbuild/lib/python*/site-packages/ziglang/zig" 2>/dev/null || \
+                    true)
+          if [ -n "$ZIG_BIN" ]; then
+            echo "CARGO_ZIGBUILD_ZIG_COMMAND=$ZIG_BIN" >> "$GITHUB_ENV"
+            echo "Using zig: $ZIG_BIN"
+          else
+            echo "CARGO_ZIGBUILD_ZIG_COMMAND=python3 -m ziglang" >> "$GITHUB_ENV"
+            echo "Using fallback: python3 -m ziglang"
+          fi
+
+      - name: Run tests
+        run: cargo test --workspace --target ${{ matrix.target }}
+
+      - run: cargo zigbuild --release --target ${{ matrix.target }}.${{ matrix.glibc }}
+        if: runner.os == 'Linux'
+
+      - run: cargo build --release --target ${{ matrix.target }}
+        if: runner.os != 'Linux'
+
+      - name: Package artifact
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          BINARY="${{ env.BINARY_NAME }}${{ matrix.ext }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            strip "target/${{ matrix.target }}/release/$BINARY"
+          fi
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/$BINARY" dist/
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "../${{ env.BINARY_NAME }}-${VERSION}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}.zip" "$BINARY"
+          else
+            zip -r "../${{ env.BINARY_NAME }}-${VERSION}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}.zip" "$BINARY"
+          fi
+        working-directory: ${{ github.workspace }}
+
+      - name: Generate SHA-256 checksums
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -e
+          shopt -s nullglob
+          files=(${{ env.BINARY_NAME }}-*.zip)
+          for f in "${files[@]}"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$f" > "$f.sha256"
+            else
+              shasum -a 256 "$f" > "$f.sha256"
+            fi
+            cat "$f.sha256"
+          done
+
+      - name: Generate SHA-256 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem -File toycode-*.zip | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            # Write ASCII with LF line endings so `sha256sum -c` accepts it on Linux/macOS.
+            [IO.File]::WriteAllText("$($_.FullName).sha256", "$hash  $($_.Name)`n")
+            Get-Content "$($_.FullName).sha256"
+          }
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            ${{ env.BINARY_NAME }}-*.zip
+            ${{ env.BINARY_NAME }}-*.sha256
+          name: Release ${{ github.ref_name }}
+          generate_release_notes: true
