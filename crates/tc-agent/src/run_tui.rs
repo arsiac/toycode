@@ -25,17 +25,30 @@ use crate::compact;
 use crate::model::{apply_model_command, model_arg, select_model_runtime};
 use crate::run_once::finish_session;
 
+/// TUI 模式的运行参数。
+pub(crate) struct TuiRun<'a> {
+    pub(crate) env: &'a Env,
+    pub(crate) config: &'a Config,
+    pub(crate) provider: OpenAiProvider,
+    pub(crate) model: Model,
+    pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
+    pub(crate) extensions: Arc<ExtensionRegistry>,
+    pub(crate) continue_session: bool,
+    pub(crate) initial_prompt: Option<String>,
+}
+
 /// 启动 TUI 并驱动 agent 轮次循环。
-pub(crate) async fn run_tui_mode(
-    env: &Env,
-    config: &Config,
-    mut provider: OpenAiProvider,
-    mut model: Model,
-    choices: &mut Vec<tc_config::ModelChoice>,
-    extensions: Arc<ExtensionRegistry>,
-    continue_session: bool,
-    initial_prompt: Option<String>,
-) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> {
+    let TuiRun {
+        env,
+        config,
+        mut provider,
+        mut model,
+        choices,
+        extensions,
+        continue_session,
+        initial_prompt,
+    } = run;
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<UiInput>();
     let (status_tx, status_rx) = mpsc::unbounded_channel::<Option<Vec<String>>>();

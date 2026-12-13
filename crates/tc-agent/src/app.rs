@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::model::{format_model_list, refresh_catalog, runtime_from_choice, select_choice};
 use crate::run_once::run_once;
-use crate::run_tui::run_tui_mode;
+use crate::run_tui::{TuiRun, run_tui_mode};
 use crate::{RunMode, RunOptions};
 
 /// 把工作目录缩写为 `~` 前缀形式。
@@ -369,16 +369,16 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
     let initial_prompt = options.prompt.clone();
     match options.mode {
         RunMode::Tui => {
-            run_tui_mode(
+            run_tui_mode(TuiRun {
                 env,
                 config,
                 provider,
                 model,
-                &mut choices,
+                choices: &mut choices,
                 extensions,
                 continue_session,
                 initial_prompt,
-            )
+            })
             .await
         }
         RunMode::Text | RunMode::Json => {
