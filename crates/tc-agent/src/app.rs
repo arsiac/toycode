@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::model::{format_model_list, refresh_catalog, runtime_from_choice, select_choice};
 use crate::run_once::run_once;
-use crate::run_tui::{TuiRun, run_tui_mode};
+use crate::run_tui::{TuiRun, run_tui_mode, run_tui_setup};
 use crate::{RunMode, RunOptions};
 
 /// 把工作目录缩写为 `~` 前缀形式。
@@ -329,8 +329,33 @@ async fn load_extensions(
     Ok(Arc::new(extensions))
 }
 
+/// 生成欢迎区的 provider 配置引导。
+pub(crate) fn provider_setup_notice(env: &Env) -> String {
+    let path = tc_config::config_file_path(Profile::current(), env);
+    format!(
+        "---\n[Providers]\n  No provider configured in {}.\n  Add [provider.<id>] with base_url and api_key_env,\n  then set [default] provider or pass --provider <id>.",
+        path.display()
+    )
+}
+
+/// 非交互模式缺少 provider 时的错误。
+fn setup_error(env: &Env) -> Box<dyn Error> {
+    format!(
+        "No provider configured. Add [provider.<id>] to {} with base_url and api_key_env, then set [default] provider or pass --provider <id>.",
+        tc_config::config_file_path(Profile::current(), env).display()
+    )
+    .into()
+}
+
 /// 启动入口：解析参数并选择输出模式。
 pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), Box<dyn Error>> {
+    if config.providers.is_empty() {
+        let extensions = load_extensions(env, config, options.plan).await?;
+        return match options.mode {
+            RunMode::Tui => run_tui_setup(env, config, extensions).await,
+            RunMode::Text | RunMode::Json => Err(setup_error(env)),
+        };
+    }
     let mut choices = config.model_choices(env);
     let provider_id = options
         .provider
@@ -404,8 +429,53 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
     use super::*;
     use crate::session::{LineageRecord, save_lineage};
+
+    fn empty_config() -> Config {
+        Config {
+            defaults: tc_config::DefaultConfig::default(),
+            logging: tc_config::LoggingConfig::default(),
+            session: tc_config::SessionConfig::default(),
+            display: tc_config::DisplayConfig::default(),
+            tools: tc_config::ToolsConfig::default(),
+            providers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn provider_setup_notice_includes_config_path() {
+        let env = Env {
+            cwd: Some(PathBuf::from("/work")),
+            ..Env::default()
+        };
+        let notice = provider_setup_notice(&env);
+        assert!(notice.contains("[Providers]"));
+        assert!(notice.contains("/work/.dev/config/config.toml"));
+        assert!(notice.contains("base_url and api_key_env"));
+    }
+
+    #[tokio::test]
+    async fn run_without_provider_in_text_mode_returns_guidance() {
+        let error = run(
+            &Env::default(),
+            &empty_config(),
+            RunOptions {
+                prompt: Some("hi".to_owned()),
+                mode: RunMode::Text,
+                provider: None,
+                model: None,
+                plan: false,
+                continue_session: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("No provider configured"));
+    }
 
     struct NamedTool(&'static str);
 

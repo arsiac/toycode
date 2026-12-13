@@ -1,18 +1,20 @@
 //! TOML 配置加载与 Raw 结构反序列化。
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::Path;
 
 use serde::Deserialize;
 
-use super::paths::{config_dirs, resolve_env_file};
+use super::paths::{config_dirs, config_file_path, resolve_env_file};
 use super::{
-    CONFIG_FILE, Config, ConfigError, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS, DEFAULT_LOG_LEVEL,
-    DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS,
+    CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS,
+    DEFAULT_LOG_LEVEL, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS,
     DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig, ModelEntry, Profile,
     ProviderEntry, SessionConfig, ToolsConfig,
 };
 
-/// 在候选目录中查找并加载第一份存在的配置。
+/// 在候选目录中查找并加载第一份存在的配置；没有配置时生成默认配置。
 pub fn load(profile: Profile, env: &super::Env) -> Result<Config, ConfigError> {
     let dirs = config_dirs(profile, env);
     for dir in &dirs {
@@ -21,113 +23,143 @@ pub fn load(profile: Profile, env: &super::Env) -> Result<Config, ConfigError> {
             continue;
         }
         let text = std::fs::read_to_string(&path).map_err(ConfigError::Read)?;
-        let raw: RawConfig = toml::from_str(&text).map_err(ConfigError::Parse)?;
-        let defaults = match raw.default {
-            Some(RawDefault::Provider(provider)) => DefaultConfig {
-                provider: Some(provider),
-                ..DefaultConfig::default()
-            },
-            Some(RawDefault::Config(value)) => DefaultConfig {
-                provider: value.provider,
-                model: value.model,
-                context_window: value.context_window,
-                reasoning: value.reasoning,
-                reasoning_effort: value.reasoning_effort,
-            },
-            None => DefaultConfig::default(),
-        };
-        let logging = match raw.logging {
-            Some(value) => LoggingConfig {
-                level: value.level.unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned()),
-                keep_days: value.keep_days.unwrap_or(DEFAULT_KEEP_DAYS),
-            },
-            None => LoggingConfig::default(),
-        };
-        if logging.keep_days == 0 {
-            return Err(ConfigError::InvalidKeepDays);
-        }
-        let session = match raw.session {
-            Some(value) => SessionConfig {
-                keep_days: value.keep_days.unwrap_or(DEFAULT_SESSION_KEEP_DAYS),
-            },
-            None => SessionConfig::default(),
-        };
-        if session.keep_days == 0 {
-            return Err(ConfigError::InvalidSessionKeepDays);
-        }
-        let display = match raw.display {
-            Some(value) => DisplayConfig {
-                thinking: value.thinking.unwrap_or(DEFAULT_SHOW_THINKING),
-            },
-            None => DisplayConfig::default(),
-        };
-        let tools = raw
-            .tools
-            .map_or_else(ToolsConfig::default, |value| ToolsConfig {
-                enabled: value.enabled.unwrap_or_default(),
-                disabled: value.disabled.unwrap_or_default(),
-            });
-        let mut providers = BTreeMap::new();
-        for (id, entry) in raw.provider {
-            if entry.model.is_some() {
-                return Err(ConfigError::RemovedModelField(id));
-            }
-            if entry.api_key_env.trim().is_empty() {
-                return Err(ConfigError::EmptyApiKeyEnv);
-            }
-            let env_file = match entry.env_file {
-                Some(name) => Some(resolve_env_file(&name, dir)?),
-                None => None,
-            };
-            let models = entry
-                .models
-                .unwrap_or_default()
-                .into_iter()
-                .map(|model| ModelEntry {
-                    id: model.id,
-                    context_window: model
-                        .context_window
-                        .or(defaults.context_window)
-                        .unwrap_or(DEFAULT_CONTEXT_WINDOW),
-                    reasoning: model
-                        .reasoning
-                        .or(defaults.reasoning)
-                        .unwrap_or(DEFAULT_REASONING),
-                    reasoning_effort: model
-                        .reasoning_effort
-                        .or_else(|| defaults.reasoning_effort.clone()),
-                })
-                .collect();
-            providers.insert(
-                id.clone(),
-                ProviderEntry {
-                    name: entry.name.unwrap_or_else(|| id.clone()),
-                    id,
-                    kind: entry.kind.unwrap_or_else(|| "openai".to_owned()),
-                    base_url: entry.base_url,
-                    default_model: entry.default_model,
-                    models,
-                    api_key_env: entry.api_key_env,
-                    env_file,
-                    timeout: entry.timeout.unwrap_or(DEFAULT_PROVIDER_TIMEOUT_SECS),
-                },
-            );
-        }
-        return Ok(Config {
-            defaults,
-            logging,
-            session,
-            display,
-            tools,
-            providers,
-        });
+        return parse_config(&text, dir);
     }
-    let searched = dirs
-        .iter()
-        .map(|dir| dir.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(ConfigError::NotFound(searched))
+    Ok(load_or_generate(&config_file_path(profile, env)))
+}
+
+/// 配置缺失时写入模板并返回配置，写盘或解析失败回退内存默认。
+fn load_or_generate(path: &Path) -> Config {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut readable = false;
+    if std::fs::create_dir_all(dir).is_ok() {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                if file.write_all(DEFAULT_CONFIG.as_bytes()).is_ok() {
+                    readable = true;
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => readable = true,
+            Err(_) => {}
+        }
+    }
+    if readable
+        && let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(config) = parse_config(&text, dir)
+    {
+        return config;
+    }
+    parse_config(DEFAULT_CONFIG, dir).expect("bundled default config is valid")
+}
+
+/// 解析配置文本，按所在目录定位 env_file。
+fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
+    let raw: RawConfig = toml::from_str(text).map_err(ConfigError::Parse)?;
+    let defaults = match raw.default {
+        Some(RawDefault::Provider(provider)) => DefaultConfig {
+            provider: Some(provider),
+            ..DefaultConfig::default()
+        },
+        Some(RawDefault::Config(value)) => DefaultConfig {
+            provider: value.provider,
+            model: value.model,
+            context_window: value.context_window,
+            reasoning: value.reasoning,
+            reasoning_effort: value.reasoning_effort,
+        },
+        None => DefaultConfig::default(),
+    };
+    let logging = match raw.logging {
+        Some(value) => LoggingConfig {
+            level: value.level.unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned()),
+            keep_days: value.keep_days.unwrap_or(DEFAULT_KEEP_DAYS),
+        },
+        None => LoggingConfig::default(),
+    };
+    if logging.keep_days == 0 {
+        return Err(ConfigError::InvalidKeepDays);
+    }
+    let session = match raw.session {
+        Some(value) => SessionConfig {
+            keep_days: value.keep_days.unwrap_or(DEFAULT_SESSION_KEEP_DAYS),
+        },
+        None => SessionConfig::default(),
+    };
+    if session.keep_days == 0 {
+        return Err(ConfigError::InvalidSessionKeepDays);
+    }
+    let display = match raw.display {
+        Some(value) => DisplayConfig {
+            thinking: value.thinking.unwrap_or(DEFAULT_SHOW_THINKING),
+        },
+        None => DisplayConfig::default(),
+    };
+    let tools = raw
+        .tools
+        .map_or_else(ToolsConfig::default, |value| ToolsConfig {
+            enabled: value.enabled.unwrap_or_default(),
+            disabled: value.disabled.unwrap_or_default(),
+        });
+    let mut providers = BTreeMap::new();
+    for (id, entry) in raw.provider {
+        if entry.model.is_some() {
+            return Err(ConfigError::RemovedModelField(id));
+        }
+        if entry.api_key_env.trim().is_empty() {
+            return Err(ConfigError::EmptyApiKeyEnv);
+        }
+        let env_file = match entry.env_file {
+            Some(name) => Some(resolve_env_file(&name, dir)?),
+            None => None,
+        };
+        let models = entry
+            .models
+            .unwrap_or_default()
+            .into_iter()
+            .map(|model| ModelEntry {
+                id: model.id,
+                context_window: model
+                    .context_window
+                    .or(defaults.context_window)
+                    .unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                reasoning: model
+                    .reasoning
+                    .or(defaults.reasoning)
+                    .unwrap_or(DEFAULT_REASONING),
+                reasoning_effort: model
+                    .reasoning_effort
+                    .or_else(|| defaults.reasoning_effort.clone()),
+            })
+            .collect();
+        providers.insert(
+            id.clone(),
+            ProviderEntry {
+                name: entry.name.unwrap_or_else(|| id.clone()),
+                id,
+                kind: entry.kind.unwrap_or_else(|| "openai".to_owned()),
+                base_url: entry.base_url,
+                default_model: entry.default_model,
+                models,
+                api_key_env: entry.api_key_env,
+                env_file,
+                timeout: entry.timeout.unwrap_or(DEFAULT_PROVIDER_TIMEOUT_SECS),
+            },
+        );
+    }
+    Ok(Config {
+        defaults,
+        logging,
+        session,
+        display,
+        tools,
+        providers,
+    })
 }
 
 /// 解析 KEY=VALUE 文本，忽略注释与空行，去掉成对引号。
@@ -167,6 +199,7 @@ struct RawConfig {
     session: Option<RawSession>,
     display: Option<RawDisplay>,
     tools: Option<RawTools>,
+    #[serde(default)]
     provider: BTreeMap<String, RawProvider>,
 }
 
@@ -593,12 +626,64 @@ reasoning_effort = "low"
     }
 
     #[test]
-    fn missing_config_reports_searched_dirs() {
-        let root = temp_dir("missing");
-        let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
-        assert!(matches!(error, ConfigError::NotFound(_)));
-        let searched = std::path::Path::new(".dev").join("config");
-        assert!(error.to_string().contains(&searched.display().to_string()));
+    fn missing_config_generates_default() {
+        let root = temp_dir("missing-generate");
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert!(config.providers.is_empty());
+        assert_eq!(config.logging, LoggingConfig::default());
+        assert_eq!(config.session, SessionConfig::default());
+        assert!(config.display.thinking);
+        let path = root.join(".dev/config").join(CONFIG_FILE);
+        assert!(path.is_file());
+        assert!(fs::read_to_string(path).unwrap().contains("[logging]"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generated_config_is_reused() {
+        let root = temp_dir("generated-reuse");
+        let dir = root.join(".dev/config");
+        load(Profile::Dev, &dev_env(&root)).unwrap();
+        fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.providers.len(), 2);
+        assert_eq!(config.defaults.provider.as_deref(), Some("local"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_or_generate_already_exists_is_parsed() {
+        let root = temp_dir("generate-exists");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
+        let config = load_or_generate(&dir.join(CONFIG_FILE));
+        assert_eq!(config.providers.len(), 2);
+        assert_eq!(config.providers["local"].name, "Local Service");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_or_generate_falls_back_when_path_is_directory() {
+        let root = temp_dir("generate-dir");
+        let path = root.join(".dev/config").join(CONFIG_FILE);
+        fs::create_dir_all(&path).unwrap();
+        let config = load_or_generate(&path);
+        assert!(config.providers.is_empty());
+        assert_eq!(config.logging, LoggingConfig::default());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_provider_section_parses() {
+        let root = temp_dir("empty-provider");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        // 旧配置漏写 provider 键现在按空 provider 处理，进入无 provider 启动分支。
+        fs::write(dir.join(CONFIG_FILE), "[logging]\nlevel = 'debug'\n").unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert!(config.providers.is_empty());
+        assert_eq!(config.logging.level, "debug");
         let _ = fs::remove_dir_all(&root);
     }
 

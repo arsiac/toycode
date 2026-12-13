@@ -8,6 +8,36 @@ use thiserror::Error;
 
 const APP_NAME: &str = "toycode";
 const CONFIG_FILE: &str = "config.toml";
+
+/// 首次启动时写入的默认配置模板。
+pub(crate) const DEFAULT_CONFIG: &str = r#"# toycode configuration
+
+[default]
+# provider = "myapi"
+# model = "gpt-4o-mini"
+
+[logging]
+level = "info"
+keep_days = 7
+
+[session]
+keep_days = 7
+
+[display]
+thinking = true
+
+# Add a provider to get started:
+# [provider.myapi]
+# name = "My API"
+# kind = "openai"
+# base_url = "https://api.example.com/v1"
+# api_key_env = "MY_API_KEY"
+# env_file = ".env"
+#
+# [[provider.myapi.models]]
+# id = "gpt-4o-mini"
+"#;
+
 /// 默认日志级别。
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 /// 默认日志保留天数。
@@ -29,7 +59,7 @@ mod paths;
 
 pub use loader::{load, parse_env_file};
 pub use model_ref::find_model_choice;
-pub use paths::{cache_dir, config_dirs, data_dir};
+pub use paths::{cache_dir, config_dirs, config_file_path, data_dir};
 
 /// 配置目录选择的构建类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,9 +281,6 @@ pub struct Config {
 /// 配置加载与解析错误。
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    /// 未找到配置文件。
-    #[error("config file {CONFIG_FILE} not found (searched: {0})")]
-    NotFound(String),
     /// 读取配置失败。
     #[error("failed to read config: {0}")]
     Read(#[from] io::Error),

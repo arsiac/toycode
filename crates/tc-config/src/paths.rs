@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{APP_NAME, ConfigError, Env, Profile};
+use super::{APP_NAME, CONFIG_FILE, ConfigError, Env, Profile};
 
 /// 按 profile 返回配置目录。
 pub fn config_dirs(profile: Profile, env: &Env) -> Vec<PathBuf> {
@@ -18,6 +18,18 @@ pub fn config_dirs(profile: Profile, env: &Env) -> Vec<PathBuf> {
             .map(|dir| vec![dir.join(APP_NAME)])
             .unwrap_or_default(),
     }
+}
+
+/// 返回配置文件的写入目标；候选目录为空时用相对路径兜底。
+pub fn config_file_path(profile: Profile, env: &Env) -> PathBuf {
+    config_dirs(profile, env)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| match profile {
+            Profile::Dev => PathBuf::from(".dev").join("config"),
+            Profile::Release => PathBuf::from(".config").join(APP_NAME),
+        })
+        .join(CONFIG_FILE)
 }
 
 /// 返回应用专属缓存目录：开发构建用工作区 `.dev/cache`，发布构建用 XDG 缓存目录。
@@ -114,6 +126,36 @@ mod tests {
     fn release_dir_without_config_dir_is_empty() {
         let env = Env::default();
         assert!(config_dirs(Profile::Release, &env).is_empty());
+    }
+
+    #[test]
+    fn config_file_path_uses_profile_dirs() {
+        let env = Env {
+            cwd: Some(PathBuf::from("/work")),
+            config_dir: Some(PathBuf::from("/home/u/.config")),
+            ..Env::default()
+        };
+        assert_eq!(
+            config_file_path(Profile::Dev, &env),
+            PathBuf::from("/work/.dev/config/config.toml")
+        );
+        assert_eq!(
+            config_file_path(Profile::Release, &env),
+            PathBuf::from("/home/u/.config/toycode/config.toml")
+        );
+    }
+
+    #[test]
+    fn config_file_path_falls_back_when_dirs_unavailable() {
+        let env = Env::default();
+        assert_eq!(
+            config_file_path(Profile::Dev, &env),
+            PathBuf::from(".dev/config/config.toml")
+        );
+        assert_eq!(
+            config_file_path(Profile::Release, &env),
+            PathBuf::from(".config/toycode/config.toml")
+        );
     }
 
     #[test]

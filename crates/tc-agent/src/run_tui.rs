@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 use crate::app::{
-    build_transform, find_previous_summary, git_branch, lineage_text, load_session, short_cwd,
-    tool_summary,
+    build_transform, find_previous_summary, git_branch, lineage_text, load_session,
+    provider_setup_notice, short_cwd, tool_summary,
 };
 use crate::compact;
 use crate::model::{apply_model_command, model_arg, select_model_runtime};
@@ -102,6 +102,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
     } else {
         let _ = session_ui_tx.send(SessionUi::Reset {
             tool_summary: summary.clone(),
+            setup_notice: None,
         });
     }
     let _ = info_tx.send(FooterInfo {
@@ -242,6 +243,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                                 session = fresh;
                                 let _ = session_ui_tx.send(SessionUi::Reset {
                                     tool_summary: summary.clone(),
+                                    setup_notice: None,
                                 });
                                 let _ = info_tx.send(FooterInfo {
                                     context_window: model.context_window as u64,
@@ -523,6 +525,94 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
             reasoning_effort: model.reasoning_effort.clone(),
             branch: branch.clone(),
         });
+    }
+    drop(events_tx);
+    tui.await??;
+    Ok(())
+}
+
+/// 无 provider 时只启动 TUI 展示配置引导，等待用户退出。
+pub(crate) async fn run_tui_setup(
+    env: &Env,
+    config: &Config,
+    extensions: Arc<ExtensionRegistry>,
+) -> Result<(), Box<dyn Error>> {
+    let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<UiInput>();
+    let (status_tx, status_rx) = mpsc::unbounded_channel::<Option<Vec<String>>>();
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel::<String>();
+    let (user_tx, user_rx) = mpsc::unbounded_channel::<String>();
+    let (info_tx, info_rx) = mpsc::unbounded_channel::<FooterInfo>();
+    let (model_info_tx, model_info_rx) = mpsc::unbounded_channel::<String>();
+    let (model_ui_tx, model_ui_rx) = mpsc::unbounded_channel::<ModelUi>();
+    let (session_ui_tx, session_ui_rx) = mpsc::unbounded_channel::<SessionUi>();
+    let (resume_ui_tx, resume_ui_rx) = mpsc::unbounded_channel::<ResumeUi>();
+    let (run_state_tx, run_state_rx) = mpsc::unbounded_channel::<bool>();
+    let (hint_tx, hint_rx) = mpsc::unbounded_channel::<String>();
+    let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<String>>();
+
+    let _ = status_tx.send(extensions.active_tool_names());
+    let _ = session_ui_tx.send(SessionUi::Reset {
+        tool_summary: tool_summary(&extensions),
+        setup_notice: Some(provider_setup_notice(env)),
+    });
+    let home = env.vars.get("HOME").or_else(|| env.vars.get("USERPROFILE"));
+    let cwd_path = env.cwd.as_deref();
+    let cwd = cwd_path
+        .map(|path| short_cwd(path, home))
+        .unwrap_or_default();
+    let branch = cwd_path.and_then(git_branch).unwrap_or_default();
+    let _ = info_tx.send(FooterInfo {
+        branch,
+        ..FooterInfo::default()
+    });
+    drop((
+        notice_tx,
+        user_tx,
+        model_info_tx,
+        model_ui_tx,
+        resume_ui_tx,
+        run_state_tx,
+        queue_tx,
+    ));
+
+    let tui = tokio::spawn(run_tui(
+        events_rx,
+        input_tx,
+        status_rx,
+        notice_rx,
+        user_rx,
+        info_rx,
+        model_info_rx,
+        model_ui_rx,
+        session_ui_rx,
+        resume_ui_rx,
+        run_state_rx,
+        hint_rx,
+        queue_rx,
+        cwd,
+        config.display.thinking,
+    ));
+
+    loop {
+        match input_rx.recv().await {
+            Some(UiInput::Command(command)) => {
+                if command == "quit" || command == "exit" {
+                    break;
+                }
+                let hint = if command.starts_with("model") {
+                    "No provider configured"
+                } else {
+                    "Configure a provider first"
+                };
+                let _ = hint_tx.send(hint.to_owned());
+            }
+            Some(UiInput::Prompt(_)) => {
+                let _ = hint_tx
+                    .send("No provider configured. Configure one to send messages.".to_owned());
+            }
+            None => break,
+        }
     }
     drop(events_tx);
     tui.await??;

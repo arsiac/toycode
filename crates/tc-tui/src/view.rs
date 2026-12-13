@@ -715,9 +715,15 @@ impl ViewState {
     /// 应用产品层发来的会话切换消息。
     pub fn apply_session_ui(&mut self, message: SessionUi) {
         match message {
-            SessionUi::Reset { tool_summary } => {
+            SessionUi::Reset {
+                tool_summary,
+                setup_notice,
+            } => {
                 self.reset_session();
                 self.push_info_block(&tool_summary);
+                if let Some(notice) = setup_notice {
+                    self.push_info_block(&notice);
+                }
             }
             SessionUi::Loaded(messages) => {
                 self.reset_session();
@@ -1634,9 +1640,22 @@ mod tests {
         view.push_user("old");
         view.apply_session_ui(SessionUi::Reset {
             tool_summary: String::new(),
+            setup_notice: None,
         });
         assert_eq!(view.entries.len(), 1);
         assert!(matches!(&view.entries[0], Entry::Help(text) if text == WELCOME_TEXT));
+    }
+
+    #[test]
+    fn apply_session_ui_reset_shows_setup_notice() {
+        let mut view = ViewState::new("/work", true);
+        view.apply_session_ui(SessionUi::Reset {
+            tool_summary: "tools".to_owned(),
+            setup_notice: Some("[Providers]\n  No provider configured".to_owned()),
+        });
+        assert_eq!(view.entries.len(), 3);
+        assert!(matches!(&view.entries[0], Entry::Help(text) if text == WELCOME_TEXT));
+        assert!(matches!(&view.entries[2], Entry::Info(text) if text.contains("[Providers]")));
     }
 
     #[test]
