@@ -34,6 +34,7 @@ pub(crate) async fn run_tui_mode(
     choices: &mut Vec<tc_config::ModelChoice>,
     extensions: Arc<ExtensionRegistry>,
     continue_session: bool,
+    initial_prompt: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<UiInput>();
@@ -101,6 +102,10 @@ pub(crate) async fn run_tui_mode(
     });
 
     let mut pending: VecDeque<String> = VecDeque::new();
+    // 命令行位置参数作为首条消息，进入 TUI 后立即发起。
+    if let Some(prompt) = initial_prompt {
+        pending.push_back(prompt);
+    }
     let mut pending_switch: VecDeque<String> = VecDeque::new();
     let mut resume_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut paused = false;

@@ -366,6 +366,7 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
     let extensions = load_extensions(env, config, options.plan).await?;
 
     let continue_session = options.continue_session;
+    let initial_prompt = options.prompt.clone();
     match options.mode {
         RunMode::Tui => {
             run_tui_mode(
@@ -376,6 +377,7 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                 &mut choices,
                 extensions,
                 continue_session,
+                initial_prompt,
             )
             .await
         }

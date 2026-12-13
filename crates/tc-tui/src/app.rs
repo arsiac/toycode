@@ -63,6 +63,13 @@ pub async fn run_tui(
     // 拖拽期间边缘自动滚动的方向与指针位置。
     let mut auto_scroll: Option<(i8, u16, u16)> = None;
     let mut result = Ok(());
+    // 启动积压消息按固定顺序吸收，保证会话重置先于首条用户消息渲染。
+    while let Ok(ui) = session_ui.try_recv() {
+        view.apply_session_ui(ui);
+    }
+    while let Ok(text) = user_messages.try_recv() {
+        view.push_user(text);
+    }
 
     loop {
         tokio::select! {
