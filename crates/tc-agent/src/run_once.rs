@@ -216,7 +216,9 @@ mod tests {
             _options: &'a RequestOptions,
             _cancel: CancellationToken,
         ) -> EventStream<'a> {
-            Box::pin(futures::stream::iter(self.events.clone().into_iter().map(Ok)))
+            Box::pin(futures::stream::iter(
+                self.events.clone().into_iter().map(Ok),
+            ))
         }
     }
 
@@ -231,13 +233,7 @@ mod tests {
         let saved_path = manager.current_path().unwrap().display().to_string();
 
         // 极小窗口令阈值为 0，强制触发自动压缩。
-        let model = Model::with_options(
-            "tiny",
-            "fake",
-            DEFAULT_RESERVE_TOKENS as u32,
-            false,
-            None,
-        );
+        let model = Model::with_options("tiny", "fake", DEFAULT_RESERVE_TOKENS as u32, false, None);
         let provider = FakeProvider {
             events: vec![
                 StreamEvent::ContentBlockDelta {

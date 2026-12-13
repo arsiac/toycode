@@ -236,7 +236,12 @@ mod tests {
 
     #[test]
     fn cost_does_not_double_count_cache_read() {
-        let prices = TokenPrices { input: 1.0, output: 1.0, cache_read: 0.1, cache_write: 1.0 };
+        let prices = TokenPrices {
+            input: 1.0,
+            output: 1.0,
+            cache_read: 0.1,
+            cache_write: 1.0,
+        };
         let usage = Usage {
             input_tokens: 11,
             output_tokens: 0,
@@ -247,5 +252,4 @@ mod tests {
         let expected = (6.0 * 1.0 + 5.0 * 0.1) / 1_000_000.0;
         assert!((usage.cost_usd(&prices) - expected).abs() < 1e-12);
     }
-
 }

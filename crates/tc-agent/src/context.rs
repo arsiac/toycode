@@ -128,7 +128,10 @@ mod tests {
         let messages = vec![AgentMessage::user("汉".repeat(4000))];
         let tokens = estimate_tokens(&messages);
         assert_eq!(tokens, 4000 * WIDE_TOKEN_WEIGHT);
-        assert!(tokens >= 4000 / 4, "new formula should not be lower than the old one");
+        assert!(
+            tokens >= 4000 / 4,
+            "new formula should not be lower than the old one"
+        );
 
         let japanese = vec![AgentMessage::user("あ".repeat(4000))];
         let korean = vec![AgentMessage::user("한".repeat(4000))];

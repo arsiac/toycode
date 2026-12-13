@@ -125,12 +125,16 @@ mod tests {
 
     #[test]
     fn lifecycle_events_serialize_with_stable_shape() {
-        let compacted = AgentEvent::Compacted { summary: "s".into() };
+        let compacted = AgentEvent::Compacted {
+            summary: "s".into(),
+        };
         assert_eq!(
             serde_json::to_value(&compacted).unwrap(),
             serde_json::json!({ "Compacted": { "summary": "s" } })
         );
-        let saved = AgentEvent::SessionSaved { path: "/tmp/a".into() };
+        let saved = AgentEvent::SessionSaved {
+            path: "/tmp/a".into(),
+        };
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::json!({ "SessionSaved": { "path": "/tmp/a" } })

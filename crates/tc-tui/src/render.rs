@@ -741,7 +741,10 @@ fn column_to_char_index(text: &str, column: u16) -> usize {
 
 /// 把行的多个 span 拼成一条纯文本，供选择提取。
 fn line_text(line: &Line<'_>) -> String {
-    line.spans.iter().map(|span| span.content.as_ref()).collect()
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
 /// 规范化选择起止点，保证 anchor 在 focus 之前。
@@ -800,7 +803,10 @@ pub(crate) fn highlight_selection(lines: &mut [Line<'static>], selection: Select
         if from >= to {
             continue;
         }
-        let style = line.spans.first().map_or(Style::default(), |span| span.style);
+        let style = line
+            .spans
+            .first()
+            .map_or(Style::default(), |span| span.style);
         let prefix = text[..from].to_owned();
         let middle = text[from..to].to_owned();
         let suffix = text[to..].to_owned();
@@ -1503,17 +1509,27 @@ mod tests {
         let mut view = ViewState::new("/work", true);
         view.viewport = (80, 20);
         view.entries.clear();
-        view.entries.push(Entry::Assistant("hello 你好 world".to_owned()));
+        view.entries
+            .push(Entry::Assistant("hello 你好 world".to_owned()));
         let lines = build_lines(&view, 80);
         let text = line_text(&lines[0]);
         let start_col = display_width(&text[..column_to_char_index(&text, 2)]) as u16;
         let end_col = display_width(&text[..column_to_char_index(&text, 11)]) as u16;
         view.selection = Some(Selection {
-            anchor: SelectionPoint { line: 0, column: start_col },
-            focus: SelectionPoint { line: 0, column: end_col },
+            anchor: SelectionPoint {
+                line: 0,
+                column: start_col,
+            },
+            focus: SelectionPoint {
+                line: 0,
+                column: end_col,
+            },
         });
         let selected = selection_text(&view).expect("selection text");
-        assert!(selected.contains("你好"), "selection should contain CJK: {selected}");
+        assert!(
+            selected.contains("你好"),
+            "selection should contain CJK: {selected}"
+        );
     }
 
     #[test]
@@ -1548,8 +1564,10 @@ mod tests {
         let mut view = ViewState::new("/work", true);
         view.viewport = (80, 20);
         view.entries.clear();
-        view.entries.push(Entry::Assistant("hello world".to_owned()));
-        let selection = word_selection_at(&view, SelectionPoint { line: 0, column: 2 }).expect("word");
+        view.entries
+            .push(Entry::Assistant("hello world".to_owned()));
+        let selection =
+            word_selection_at(&view, SelectionPoint { line: 0, column: 2 }).expect("word");
         let lines = build_lines(&view, 80);
         let text = line_text(&lines[0]);
         let from = column_to_char_index(&text, selection.anchor.column);
@@ -1580,7 +1598,10 @@ mod tests {
         let input_rows = (0..buffer.area.height)
             .filter(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "a"))
             .count();
-        assert!(input_rows >= 3, "long line should wrap, actual rows: {input_rows}");
+        assert!(
+            input_rows >= 3,
+            "long line should wrap, actual rows: {input_rows}"
+        );
     }
 
     #[test]
@@ -1618,14 +1639,20 @@ mod tests {
             .flat_map(|y| (0..buffer.area.width).map(move |x| buffer[(x, y)].symbol().to_owned()))
             .collect();
         assert!(text.contains("Sessions"), "right session drawer is missing");
-        assert!(text.contains("new question"), "left side should render the selected session history");
+        assert!(
+            text.contains("new question"),
+            "left side should render the selected session history"
+        );
         assert!(
             text.contains("assistant answer"),
             "history should be fully rendered in normal style"
         );
         assert!(text.contains("Enter resume"), "action hint is missing");
         assert!(text.contains("/work"), "footer should remain visible");
-        assert!(text.contains("▌"), "selected row should have a persistent highlight");
+        assert!(
+            text.contains("▌"),
+            "selected row should have a persistent highlight"
+        );
         assert!(text.contains("╭"), "drawer should have a rounded border");
         assert!(
             text.contains("4 messages") && text.contains("3 tools"),
@@ -1641,7 +1668,10 @@ mod tests {
                 cell.bg == PICKER_SELECTED_BG && cell.fg == PICKER_SELECTED_FG
             })
         });
-        assert!(has_selected_style, "selected row should use green text on a dark green background");
+        assert!(
+            has_selected_style,
+            "selected row should use green text on a dark green background"
+        );
     }
 
     #[test]
@@ -1699,11 +1729,13 @@ mod tests {
         assert!(text.contains("╭"), "selector should have a rounded border");
         // 搜索框复用聊天输入框：默认光标为反向显示的块，可左右移动。
         let has_cursor = (0..buffer.area.height).any(|y| {
-            (0..buffer.area.width)
-                .any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
+            (0..buffer.area.width).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
         });
         assert!(has_cursor, "search line should show the input cursor");
-        assert!(text.contains("▌"), "selected row should have a persistent highlight");
+        assert!(
+            text.contains("▌"),
+            "selected row should have a persistent highlight"
+        );
         let search_row = (0..buffer.area.height)
             .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == ">"));
         let first_item_row = (0..buffer.area.height)
@@ -1716,14 +1748,20 @@ mod tests {
             text.contains("alpha") && text.contains("Local Provider"),
             "candidates should be shown on two lines"
         );
-        assert!(text.contains("✓ current"), "current model marker should be kept");
+        assert!(
+            text.contains("✓ current"),
+            "current model marker should be kept"
+        );
         let has_selected_style = (0..buffer.area.height).any(|y| {
             (0..buffer.area.width).any(|x| {
                 let cell = &buffer[(x, y)];
                 cell.bg == PICKER_SELECTED_BG && cell.fg == PICKER_SELECTED_FG
             })
         });
-        assert!(has_selected_style, "selected row should use green text on a dark green background");
+        assert!(
+            has_selected_style,
+            "selected row should use green text on a dark green background"
+        );
 
         let help_row = (0..buffer.area.height)
             .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "↑"));

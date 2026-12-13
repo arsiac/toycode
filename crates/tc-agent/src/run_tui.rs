@@ -813,18 +813,39 @@ mod tests {
         let session = Session::new();
         let extensions = ExtensionRegistry::new();
         assert!(matches!(
-            handle_tui_command("quit", &extensions, &status_tx, &hint_tx, &mut manager, &session)
-                .unwrap(),
+            handle_tui_command(
+                "quit",
+                &extensions,
+                &status_tx,
+                &hint_tx,
+                &mut manager,
+                &session
+            )
+            .unwrap(),
             TuiCommandResult::Quit
         ));
         assert!(matches!(
-            handle_tui_command("exit", &extensions, &status_tx, &hint_tx, &mut manager, &session)
-                .unwrap(),
+            handle_tui_command(
+                "exit",
+                &extensions,
+                &status_tx,
+                &hint_tx,
+                &mut manager,
+                &session
+            )
+            .unwrap(),
             TuiCommandResult::Quit
         ));
         assert!(matches!(
-            handle_tui_command("plan", &extensions, &status_tx, &hint_tx, &mut manager, &session)
-                .unwrap(),
+            handle_tui_command(
+                "plan",
+                &extensions,
+                &status_tx,
+                &hint_tx,
+                &mut manager,
+                &session
+            )
+            .unwrap(),
             TuiCommandResult::Continue
         ));
     }
@@ -837,8 +858,15 @@ mod tests {
         let session = Session::new();
         let extensions = ExtensionRegistry::new();
         assert!(matches!(
-            handle_tui_command("foo", &extensions, &status_tx, &hint_tx, &mut manager, &session)
-                .unwrap(),
+            handle_tui_command(
+                "foo",
+                &extensions,
+                &status_tx,
+                &hint_tx,
+                &mut manager,
+                &session
+            )
+            .unwrap(),
             TuiCommandResult::Continue
         ));
         assert_eq!(hint_rx.try_recv().unwrap(), "Unknown command: /foo");
@@ -851,9 +879,15 @@ mod tests {
         let mut manager = SessionManager::in_memory();
         let session = Session::new();
         let extensions = ExtensionRegistry::new();
-        let result =
-            handle_tui_command("new", &extensions, &status_tx, &hint_tx, &mut manager, &session)
-                .unwrap();
+        let result = handle_tui_command(
+            "new",
+            &extensions,
+            &status_tx,
+            &hint_tx,
+            &mut manager,
+            &session,
+        )
+        .unwrap();
         let TuiCommandResult::NewSession(fresh) = result else {
             panic!("new session expected");
         };
@@ -930,7 +964,10 @@ mod tests {
         .unwrap();
         assert!(handled);
         assert!(model_info_rx.try_recv().unwrap().contains("Root session"));
-        assert!(hint_rx.try_recv().is_err(), "lineage must not use hint channel");
+        assert!(
+            hint_rx.try_recv().is_err(),
+            "lineage must not use hint channel"
+        );
     }
 
     fn resume_temp_root(name: &str) -> PathBuf {

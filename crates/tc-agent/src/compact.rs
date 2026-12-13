@@ -71,13 +71,8 @@ pub async fn compact(
     llm_messages.extend(convert_to_llm(messages));
 
     let request_options = RequestOptions::default();
-    let mut stream = Box::pin(provider.stream(
-        model,
-        &llm_messages,
-        &[],
-        &request_options,
-        cancel.clone(),
-    ));
+    let mut stream =
+        Box::pin(provider.stream(model, &llm_messages, &[], &request_options, cancel.clone()));
     let mut summary = String::new();
     loop {
         if cancel.is_cancelled() {
@@ -175,9 +170,15 @@ mod tests {
             text_delta("Ship feature"),
             StreamEvent::MessageStop,
         ]);
-        let summary = compact(&provider, &Model::new("m", "fake"), &[], None, CancellationToken::new())
-            .await
-            .unwrap();
+        let summary = compact(
+            &provider,
+            &Model::new("m", "fake"),
+            &[],
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(summary, "## Goal\nShip feature");
         let seen = provider.seen.read().expect("seen lock poisoned");
         let prompt = llm_text(&seen[0]);

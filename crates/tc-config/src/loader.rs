@@ -603,7 +603,9 @@ reasoning_effort = "low"
 
     #[test]
     fn env_file_parser_handles_quotes_and_comments() {
-        let values = parse_env_file("# comment\nA=1\nexport B = \"two\"\nC='three' # trailing note\nD=x=y\n");
+        let values = parse_env_file(
+            "# comment\nA=1\nexport B = \"two\"\nC='three' # trailing note\nD=x=y\n",
+        );
         assert_eq!(values.get("A").map(String::as_str), Some("1"));
         assert_eq!(values.get("B").map(String::as_str), Some("two"));
         assert_eq!(values.get("C").map(String::as_str), Some("three"));

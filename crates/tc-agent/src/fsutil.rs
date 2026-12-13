@@ -44,7 +44,9 @@ pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
         clean_stale_tmp(path);
     }
     let tmp = tmp_path(path);
-    let permissions = fs::metadata(path).ok().map(|metadata| metadata.permissions());
+    let permissions = fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
     let result = (|| -> io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(content.as_bytes())?;

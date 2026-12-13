@@ -621,7 +621,11 @@ impl ViewState {
     }
 
     /// 屏幕绝对坐标转内容坐标，但把越界部分夹到历史区内；用于拖拽越过边界时延伸选择。
-    pub(crate) fn clamped_point_from_screen(&self, column: u16, row: u16) -> Option<SelectionPoint> {
+    pub(crate) fn clamped_point_from_screen(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<SelectionPoint> {
         let (origin_x, origin_y) = self.history_origin;
         let (width, height) = self.viewport;
         if width == 0 || height == 0 {

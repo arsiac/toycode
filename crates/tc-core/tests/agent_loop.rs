@@ -50,12 +50,7 @@ impl AgentTool for FakeWriteTool {
             .map(|path| normalize_write_target(Path::new(path)))
     }
 
-    async fn execute(
-        &self,
-        id: &str,
-        _arguments: Value,
-        _cancel: CancellationToken,
-    ) -> ToolResult {
+    async fn execute(&self, id: &str, _arguments: Value, _cancel: CancellationToken) -> ToolResult {
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         self.order.lock().unwrap().push(id.to_owned());
@@ -812,8 +807,18 @@ async fn provider_sees_active_toolset_and_restores_it() {
 }
 
 fn write_target_turn(path: &str) -> Vec<StreamEvent> {
-    let mut blocks = tool_call(0, "e1", "edit", json!({"path": path, "old_text": "a", "new_text": "b"}));
-    blocks.extend(tool_call(1, "e2", "edit", json!({"path": path, "old_text": "c", "new_text": "d"})));
+    let mut blocks = tool_call(
+        0,
+        "e1",
+        "edit",
+        json!({"path": path, "old_text": "a", "new_text": "b"}),
+    );
+    blocks.extend(tool_call(
+        1,
+        "e2",
+        "edit",
+        json!({"path": path, "old_text": "c", "new_text": "d"}),
+    ));
     assistant_turn(blocks, StopReason::ToolUse)
 }
 
@@ -852,7 +857,11 @@ async fn same_write_target_runs_serially() {
     drop(_steering_tx);
     drop(_follow_tx);
 
-    assert_eq!(peak.load(Ordering::SeqCst), 1, "calls to the same target should run serially");
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "calls to the same target should run serially"
+    );
     assert_eq!(
         *order.lock().unwrap(),
         vec!["e1".to_owned(), "e2".to_owned()],
@@ -864,12 +873,8 @@ async fn same_write_target_runs_serially() {
 async fn different_write_targets_run_concurrently() {
     let turns = vec![
         {
-            let mut blocks = tool_call(
-                0,
-                "e1",
-                "edit",
-                json!({"path": "/tmp/toycode-batch-a.txt"}),
-            );
+            let mut blocks =
+                tool_call(0, "e1", "edit", json!({"path": "/tmp/toycode-batch-a.txt"}));
             blocks.extend(tool_call(
                 1,
                 "e2",
@@ -910,5 +915,9 @@ async fn different_write_targets_run_concurrently() {
     drop(_steering_tx);
     drop(_follow_tx);
 
-    assert_eq!(peak.load(Ordering::SeqCst), 2, "calls to different targets should run concurrently");
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        2,
+        "calls to different targets should run concurrently"
+    );
 }

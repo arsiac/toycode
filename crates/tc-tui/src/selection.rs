@@ -124,15 +124,24 @@ mod tests {
     }
 
     fn down(g: &mut SelectionGesture, x: u16, y: u16, t: u64) -> Gesture {
-        g.feed(mouse(MouseEventKind::Down(MouseButton::Left), x, y), Instant::now() + Duration::from_millis(t))
+        g.feed(
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+            Instant::now() + Duration::from_millis(t),
+        )
     }
 
     fn drag(g: &mut SelectionGesture, x: u16, y: u16, t: u64) -> Gesture {
-        g.feed(mouse(MouseEventKind::Drag(MouseButton::Left), x, y), Instant::now() + Duration::from_millis(t))
+        g.feed(
+            mouse(MouseEventKind::Drag(MouseButton::Left), x, y),
+            Instant::now() + Duration::from_millis(t),
+        )
     }
 
     fn up(g: &mut SelectionGesture, x: u16, y: u16, t: u64) -> Gesture {
-        g.feed(mouse(MouseEventKind::Up(MouseButton::Left), x, y), Instant::now() + Duration::from_millis(t))
+        g.feed(
+            mouse(MouseEventKind::Up(MouseButton::Left), x, y),
+            Instant::now() + Duration::from_millis(t),
+        )
     }
 
     #[test]
@@ -158,7 +167,11 @@ mod tests {
         assert_eq!(down(&mut g, 20, 8, 100), Gesture::None);
         assert_eq!(
             up(&mut g, 20, 8, 110),
-            Gesture::MultiClick { clicks: 2, column: 20, row: 8 }
+            Gesture::MultiClick {
+                clicks: 2,
+                column: 20,
+                row: 8
+            }
         );
     }
 
@@ -185,15 +198,24 @@ mod tests {
             Gesture::None
         );
         assert_eq!(
-            g.feed(mouse(MouseEventKind::Down(MouseButton::Right), 4, 4), Instant::now()),
+            g.feed(
+                mouse(MouseEventKind::Down(MouseButton::Right), 4, 4),
+                Instant::now()
+            ),
             Gesture::None
         );
         assert_eq!(
-            g.feed(mouse(MouseEventKind::Drag(MouseButton::Right), 6, 4), Instant::now()),
+            g.feed(
+                mouse(MouseEventKind::Drag(MouseButton::Right), 6, 4),
+                Instant::now()
+            ),
             Gesture::None
         );
         assert_eq!(
-            g.feed(mouse(MouseEventKind::Up(MouseButton::Right), 6, 4), Instant::now()),
+            g.feed(
+                mouse(MouseEventKind::Up(MouseButton::Right), 6, 4),
+                Instant::now()
+            ),
             Gesture::None
         );
     }

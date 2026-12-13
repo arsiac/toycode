@@ -195,15 +195,18 @@ fn handle_mouse(
         _ => {}
     }
     // Down/Drag 阶段同样需要喂入手势状态机。
-    if matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)) {
+    if matches!(
+        mouse.kind,
+        MouseEventKind::Down(_) | MouseEventKind::Drag(_)
+    ) {
         gesture.feed(mouse, std::time::Instant::now());
     }
 }
 
 /// 复制选中文本，无选择时复制最后一条助手消息，并给出状态提示。
 fn copy_selection_or_last(view: &mut ViewState) {
-    let text = render::selection_text(view)
-        .or_else(|| view.last_assistant_text().map(str::to_owned));
+    let text =
+        render::selection_text(view).or_else(|| view.last_assistant_text().map(str::to_owned));
     let Some(text) = text else {
         return;
     };

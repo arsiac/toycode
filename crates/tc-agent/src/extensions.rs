@@ -45,9 +45,7 @@ fn is_denied(target: &str, command: bool) -> bool {
 /// 深度扫描参数树的所有字符串叶子，命中 DENIED 片段即视为危险。
 fn deep_scan(value: &serde_json::Value) -> bool {
     match value {
-        serde_json::Value::String(text) => {
-            DENIED.iter().any(|fragment| text.contains(fragment))
-        }
+        serde_json::Value::String(text) => DENIED.iter().any(|fragment| text.contains(fragment)),
         serde_json::Value::Array(items) => items.iter().any(deep_scan),
         serde_json::Value::Object(map) => map.values().any(deep_scan),
         _ => false,

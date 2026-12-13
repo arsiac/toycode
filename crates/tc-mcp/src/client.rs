@@ -315,6 +315,9 @@ done
         };
         let client = McpClient::start(&config).await.unwrap();
         let error = client.list_tools().await.unwrap_err();
-        assert!(matches!(error, ClientError::Timeout), "actual error: {error}");
+        assert!(
+            matches!(error, ClientError::Timeout),
+            "actual error: {error}"
+        );
     }
 }

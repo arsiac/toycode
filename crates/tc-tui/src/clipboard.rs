@@ -35,7 +35,10 @@ fn osc52_sequence(text: &str) -> Option<String> {
 /// 直接向终端写 OSC 52 序列。
 fn write_osc52(text: &str) -> io::Result<()> {
     let sequence = osc52_sequence(text).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "text exceeds the OSC 52 size limit")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "text exceeds the OSC 52 size limit",
+        )
     })?;
     io::stdout().write_all(sequence.as_bytes())
 }
@@ -52,11 +55,20 @@ fn platform_commands() -> Vec<(String, Vec<String>)> {
             commands.push(("termux-clipboard-set".to_owned(), Vec::new()));
         }
         if env::var_os("WAYLAND_DISPLAY").is_some() {
-            commands.push(("wl-copy".to_owned(), vec!["-t".to_owned(), "text/plain".to_owned()]));
+            commands.push((
+                "wl-copy".to_owned(),
+                vec!["-t".to_owned(), "text/plain".to_owned()],
+            ));
         }
         if env::var_os("DISPLAY").is_some() {
-            commands.push(("xclip".to_owned(), vec!["-selection".to_owned(), "clipboard".to_owned()]));
-            commands.push(("xsel".to_owned(), vec!["--clipboard".to_owned(), "--input".to_owned()]));
+            commands.push((
+                "xclip".to_owned(),
+                vec!["-selection".to_owned(), "clipboard".to_owned()],
+            ));
+            commands.push((
+                "xsel".to_owned(),
+                vec!["--clipboard".to_owned(), "--input".to_owned()],
+            ));
         }
     }
     commands
@@ -139,7 +151,11 @@ mod tests {
 
     #[test]
     fn run_clipboard_command_uses_stdin() {
-        let ok = run_clipboard_command("sh", &["-c".to_owned(), "cat >/dev/null".to_owned()], "text");
+        let ok = run_clipboard_command(
+            "sh",
+            &["-c".to_owned(), "cat >/dev/null".to_owned()],
+            "text",
+        );
         assert!(ok, "cat should succeed");
     }
 

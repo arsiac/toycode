@@ -941,7 +941,11 @@ mod tests {
     fn entry_id_includes_process_id() {
         let id = new_entry_id();
         let parts: Vec<&str> = id.split('-').collect();
-        assert_eq!(parts.len(), 3, "id should contain time, pid and sequence: {id}");
+        assert_eq!(
+            parts.len(),
+            3,
+            "id should contain time, pid and sequence: {id}"
+        );
         assert_eq!(parts[1], format!("{:x}", std::process::id()));
     }
 

@@ -253,8 +253,14 @@ pub(crate) async fn handle_command(
                 return Ok(());
             };
             let previous = find_previous_summary(&session);
-            let summary =
-                compact::compact(provider, model, &session.context(), previous.as_deref(), tokio_util::sync::CancellationToken::new()).await?;
+            let summary = compact::compact(
+                provider,
+                model,
+                &session.context(),
+                previous.as_deref(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
             session.append(AgentMessage::system(format!(
                 "{}{summary}",
                 compact::SUMMARY_PREFIX

@@ -471,8 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_edits_same_path_keep_both_changes() {
-        let root =
-            std::env::temp_dir().join(format!("toycode-tools-race-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("toycode-tools-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("a.txt").to_string_lossy().into_owned();
@@ -505,7 +504,8 @@ mod tests {
 
     #[tokio::test]
     async fn write_and_edit_leave_no_tmp_files() {
-        let root = std::env::temp_dir().join(format!("toycode-tools-atomic-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("toycode-tools-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("a.txt").to_string_lossy().into_owned();
