@@ -253,7 +253,7 @@ impl ResumeSelectorState {
 
 /// 可补全的内置命令。
 const BUILTIN_COMMANDS: &[&str] = &[
-    "/plan", "/new", "/resume", "/compact", "/model", "/quit", "/exit",
+    "/plan", "/new", "/resume", "/compact", "/model", "/quit", "/exit", "/fork", "/lineage",
 ];
 
 /// 命令匹配打分：前缀优于子串，子串优于子序列。
@@ -945,6 +945,13 @@ impl ViewState {
             AgentEvent::SessionSaved { .. } => {}
             // 模型切换已由 model.rs 的 log_model_switched 记录，此处静默避免重复。
             AgentEvent::ModelSwitched { .. } => {}
+            AgentEvent::SessionForked {
+                parent_id,
+                child_id,
+                ..
+            } => {
+                info!(%child_id, %parent_id, "session forked");
+            }
         }
     }
 
@@ -1018,6 +1025,12 @@ mod tests {
     use tc_core::model::{Role, StopReason, Usage};
 
     use super::*;
+
+    #[test]
+    fn builtin_commands_include_fork_and_lineage() {
+        assert!(BUILTIN_COMMANDS.contains(&"/fork"));
+        assert!(BUILTIN_COMMANDS.contains(&"/lineage"));
+    }
 
     #[test]
     fn applies_message_and_tool_events() {
@@ -1101,7 +1114,8 @@ mod tests {
                 "/exit".to_owned(),
                 "/new".to_owned(),
                 "/resume".to_owned(),
-                "/model".to_owned()
+                "/model".to_owned(),
+                "/lineage".to_owned()
             ]
         );
     }

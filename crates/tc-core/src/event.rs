@@ -106,6 +106,17 @@ pub enum AgentEvent {
         /// 新模型标识。
         model: String,
     },
+    /// 会话已分叉。
+    SessionForked {
+        /// 父会话 id。
+        parent_id: String,
+        /// 子会话 id。
+        child_id: String,
+        /// fork 点在父会话内的 entry id。
+        fork_node_id: String,
+        /// 血缘写入失败的错误文本；成功为 None。
+        lineage_error: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -128,6 +139,40 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&switched).unwrap(),
             serde_json::json!({ "ModelSwitched": { "model": "m" } })
+        );
+        let forked = AgentEvent::SessionForked {
+            parent_id: "p".into(),
+            child_id: "c".into(),
+            fork_node_id: "n".into(),
+            lineage_error: Some("boom".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&forked).unwrap(),
+            serde_json::json!({ "SessionForked": {
+                "parent_id": "p",
+                "child_id": "c",
+                "fork_node_id": "n",
+                "lineage_error": "boom"
+            } })
+        );
+    }
+
+    #[test]
+    fn forked_event_without_lineage_error_serializes_null() {
+        let forked = AgentEvent::SessionForked {
+            parent_id: "p".into(),
+            child_id: "c".into(),
+            fork_node_id: "n".into(),
+            lineage_error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&forked).unwrap(),
+            serde_json::json!({ "SessionForked": {
+                "parent_id": "p",
+                "child_id": "c",
+                "fork_node_id": "n",
+                "lineage_error": null
+            } })
         );
     }
 }

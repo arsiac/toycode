@@ -56,6 +56,59 @@ pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
     }
 }
 
+/// 生成当前会话的血缘文本，供 `/lineage` 落 transcript 与非交互输出复用。
+pub(crate) fn lineage_text(manager: &SessionManager, session: &Session) -> String {
+    if session.is_empty() {
+        return "No active session".to_owned();
+    }
+    let current_id = manager
+        .current_path()
+        .and_then(|path| path.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let index = manager.lineage();
+    let listed = manager.list().unwrap_or_default();
+    let file_exists = |id: &str| {
+        listed.iter().any(|path| {
+            path.file_stem()
+                .is_some_and(|stem| stem.to_string_lossy() == id)
+        })
+    };
+    let mut parts = Vec::new();
+    if let Some(record) = index.parent_of(&current_id) {
+        let mut parent = format!("Forked from {}@{}", record.parent_id, record.fork_node_id);
+        if !file_exists(&record.parent_id) {
+            parent.push_str(" (pruned)");
+        }
+        parts.push(parent);
+    } else {
+        parts.push("Root session".to_owned());
+    }
+    const MAX_CHILDREN: usize = 5;
+    let children: Vec<_> = index
+        .children_of(&current_id)
+        .into_iter()
+        .filter(|(id, _)| file_exists(id))
+        .collect();
+    if children.is_empty() {
+        parts.push("children: 0".to_owned());
+        return parts.join("; ");
+    }
+    let shown: Vec<String> = children
+        .iter()
+        .take(MAX_CHILDREN)
+        .map(|(id, node)| format!("{id}@{node}"))
+        .collect();
+    let extra = children.len().saturating_sub(MAX_CHILDREN);
+    let list = if extra > 0 {
+        format!("{} (+{})", shown.join(", "), extra)
+    } else {
+        shown.join(", ")
+    };
+    parts.push(format!("children: {} ({})", children.len(), list));
+    parts.join("; ")
+}
+
 /// 从会话历史中查找上一个压缩摘要。
 pub(crate) fn find_previous_summary(session: &Session) -> Option<String> {
     session
@@ -163,6 +216,32 @@ pub(crate) async fn handle_command(
             manager.save(&session)?;
             eprintln!("[compact] summary saved");
         }
+        "fork" => {
+            let Some(session) = manager.continue_recent()? else {
+                eprintln!("[fork] no session found");
+                return Ok(());
+            };
+            match manager.fork(&session) {
+                Ok(result) => match result.lineage_error {
+                    Some(error) => eprintln!(
+                        "[fork] forked {} but lineage write failed: {error}",
+                        result.child_id
+                    ),
+                    None => eprintln!(
+                        "[fork] forked {} from {}@{}",
+                        result.child_id, result.parent_id, result.fork_node_id
+                    ),
+                },
+                Err(error) => eprintln!("[fork] {error}"),
+            }
+        }
+        "lineage" => {
+            let Some(session) = manager.continue_recent()? else {
+                eprintln!("[lineage] no session found");
+                return Ok(());
+            };
+            eprintln!("{}", lineage_text(&manager, &session));
+        }
         _ => return Err(format!("unknown command: /{name}").into()),
     }
     Ok(())
@@ -268,6 +347,140 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{LineageRecord, save_lineage};
+
+    #[test]
+    fn lineage_text_truncates_children_by_count() {
+        let root = std::env::temp_dir().join(format!(
+            "toycode-lineage-text-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut parent = manager.create().unwrap();
+        parent.append(AgentMessage::user("seed"));
+        manager.save(&parent).unwrap();
+        let parent_id = manager
+            .current_path()
+            .and_then(|path| path.file_stem())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        for index in 0..7 {
+            let child_id = format!("c{index}");
+            let record = LineageRecord {
+                parent_id: parent_id.clone(),
+                fork_node_id: format!("n{index}"),
+                created_ms: index,
+            };
+            save_lineage(&root, &child_id, &record).unwrap();
+            std::fs::write(root.join(format!("{child_id}.jsonl")), "").unwrap();
+        }
+        let text = lineage_text(&manager, &parent);
+        assert!(text.contains("children: 7 ("));
+        assert!(
+            text.contains(" (+2)"),
+            "expected 5 shown + 2 hidden: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lineage_text_ignores_ghost_children() {
+        let root = std::env::temp_dir().join(format!(
+            "toycode-lineage-ghost-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut parent = manager.create().unwrap();
+        parent.append(AgentMessage::user("seed"));
+        manager.save(&parent).unwrap();
+        let parent_id = manager
+            .current_path()
+            .and_then(|path| path.file_stem())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let record = LineageRecord {
+            parent_id: parent_id.clone(),
+            fork_node_id: "n".into(),
+            created_ms: 1,
+        };
+        save_lineage(&root, "ghost", &record).unwrap();
+        let text = lineage_text(&manager, &parent);
+        assert!(
+            text.contains("children: 0"),
+            "ghost child must be filtered: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn noninteractive_fork_and_lineage_are_handled() {
+        let cwd = std::env::temp_dir().join(format!(
+            "toycode-app-command-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let env = Env {
+            cwd: Some(cwd.clone()),
+            // Release profile 用 data_dir，显式指向临时目录避免污染工作区。
+            data_dir: Some(cwd.clone()),
+            ..Default::default()
+        };
+        let mut manager = SessionManager::new(Profile::current(), &env);
+        let mut session = manager.create().unwrap();
+        session.append(AgentMessage::user("seed"));
+        manager.save(&session).unwrap();
+        let parent_id = manager
+            .current_path()
+            .and_then(|path| path.file_stem())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let files_before = manager.list().unwrap().len();
+
+        let config = Config {
+            defaults: tc_config::DefaultConfig::default(),
+            logging: tc_config::LoggingConfig::default(),
+            session: tc_config::SessionConfig::default(),
+            display: tc_config::DisplayConfig::default(),
+            providers: std::collections::BTreeMap::new(),
+        };
+        let provider = OpenAiProvider::new("http://localhost", "k");
+        let model = Model::new("m", "fake");
+        let mut choices = Vec::new();
+
+        handle_command("fork", &config, &env, &provider, &model, &mut choices)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.list().unwrap().len(),
+            files_before + 1,
+            "fork creates a child file"
+        );
+        assert_eq!(manager.lineage().children_of(&parent_id).len(), 1);
+
+        handle_command("lineage", &config, &env, &provider, &model, &mut choices)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 
     #[test]
     fn short_cwd_abbreviates_home() {

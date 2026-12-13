@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::context;
-use crate::session::{Session, SessionManager};
+use crate::session::{ForkResult, Session, SessionManager};
 use tc_ai::{Model, OpenAiProvider};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{
@@ -17,7 +17,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
-use crate::app::{build_transform, find_previous_summary, git_branch, load_session, short_cwd};
+use crate::app::{
+    build_transform, find_previous_summary, git_branch, lineage_text, load_session, short_cwd,
+};
 use crate::compact;
 use crate::model::{apply_model_command, model_arg, select_model_runtime};
 use crate::run_once::finish_session;
@@ -190,6 +192,7 @@ pub(crate) async fn run_tui_mode(
                             &model,
                             CancellationToken::new(),
                             &events_tx,
+                            &model_info_tx,
                         )
                         .await
                         {
@@ -206,6 +209,7 @@ pub(crate) async fn run_tui_mode(
                             &status_tx,
                             &hint_tx,
                             &mut manager,
+                            &session,
                         )?;
                         match handled {
                             TuiCommandResult::Quit => break,
@@ -222,6 +226,45 @@ pub(crate) async fn run_tui_mode(
                                     reasoning_effort: model.reasoning_effort.clone(),
                                     branch: branch.clone(),
                                 });
+                                continue;
+                            }
+                            TuiCommandResult::Forked(result) => {
+                                // 取值全部在移动 session 之前完成。
+                                let messages = result.session.context();
+                                let child_id = result.child_id.clone();
+                                let parent_id = result.parent_id.clone();
+                                let fork_node_id = result.fork_node_id.clone();
+                                let lineage_error = result.lineage_error.clone();
+                                let _ = events_tx.send(AgentEvent::SessionForked {
+                                    parent_id: parent_id.clone(),
+                                    child_id: child_id.clone(),
+                                    fork_node_id: fork_node_id.clone(),
+                                    lineage_error: lineage_error.clone(),
+                                });
+                                let tokens = context::estimate_tokens(&messages);
+                                let _ = session_ui_tx.send(SessionUi::Loaded(messages));
+                                let _ = info_tx.send(FooterInfo {
+                                    context_window: model.context_window as u64,
+                                    context_tokens: tokens,
+                                    provider: model.provider.clone(),
+                                    model: model.id.clone(),
+                                    reasoning: model.reasoning,
+                                    reasoning_effort: model.reasoning_effort.clone(),
+                                    branch: branch.clone(),
+                                });
+                                session = result.session;
+                                match lineage_error {
+                                    Some(error) => {
+                                        let _ = hint_tx.send(format!(
+                                            "Forked {child_id} but lineage write failed: {error}"
+                                        ));
+                                    }
+                                    None => {
+                                        let _ = hint_tx.send(format!(
+                                            "Forked session {child_id} from {parent_id}@{fork_node_id}"
+                                        ));
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -303,8 +346,8 @@ pub(crate) async fn run_tui_mode(
                                     pending_switch.push_back(arg.to_owned());
                                 } else if let Some(spec) = other.strip_prefix("model-select ") {
                                     pending_switch.push_back(spec.trim().to_owned());
-                                } else if other == "new" {
-                                    // 运行中不支持新建会话，给出明确反馈而非静默丢弃。
+                                } else if other == "new" || other == "fork" {
+                                    // 运行中不支持新建/分叉会话，给出明确反馈而非静默丢弃。
                                     let _ = hint_tx.send(format!(
                                         "Command unavailable while running: /{other}"
                                     ));
@@ -341,6 +384,7 @@ pub(crate) async fn run_tui_mode(
                                         &model,
                                         cancel.clone(),
                                         &events_tx,
+                                        &model_info_tx,
                                     )
                                     .await
                                     {
@@ -467,6 +511,8 @@ enum TuiCommandResult {
     Continue,
     /// 新建会话，返回空会话供主循环替换。
     NewSession(Session),
+    /// 分叉会话，返回结果供主循环替换与广播。
+    Forked(ForkResult),
 }
 
 /// 后台生成压缩摘要：只拿会话快照，不持有 `&mut session`。
@@ -602,8 +648,14 @@ async fn handle_session_command(
     model: &Model,
     cancel: CancellationToken,
     events: &mpsc::UnboundedSender<AgentEvent>,
+    model_info_tx: &mpsc::UnboundedSender<String>,
 ) -> Result<bool, Box<dyn Error>> {
     match command {
+        // `/lineage` 复用模型信息通道（push_info）落 transcript；因与 footer 的 `info_tx` 同名冲突，保留原名。
+        "lineage" => {
+            let _ = model_info_tx.send(lineage_text(manager, session));
+            Ok(true)
+        }
         "compact" => {
             let previous = find_previous_summary(session);
             let summary = compact::compact(
@@ -640,6 +692,7 @@ fn handle_tui_command(
     status_tx: &mpsc::UnboundedSender<Option<Vec<String>>>,
     hint_tx: &mpsc::UnboundedSender<String>,
     manager: &mut SessionManager,
+    session: &Session,
 ) -> Result<TuiCommandResult, Box<dyn Error>> {
     match command {
         "exit" | "quit" => return Ok(TuiCommandResult::Quit),
@@ -648,6 +701,12 @@ fn handle_tui_command(
             let _ = status_tx.send(extensions.active_tool_names());
         }
         "new" => return Ok(TuiCommandResult::NewSession(manager.create()?)),
+        "fork" => match manager.fork(session) {
+            Ok(result) => return Ok(TuiCommandResult::Forked(result)),
+            Err(error) => {
+                let _ = hint_tx.send(format!("Command failed: {error}"));
+            }
+        },
         other => {
             let _ = hint_tx.send(format!("Unknown command: /{other}"));
         }
@@ -725,17 +784,21 @@ mod tests {
         let (status_tx, _status_rx) = mpsc::unbounded_channel();
         let (hint_tx, _hint_rx) = mpsc::unbounded_channel();
         let mut manager = SessionManager::in_memory();
+        let session = Session::new();
         let extensions = ExtensionRegistry::new();
         assert!(matches!(
-            handle_tui_command("quit", &extensions, &status_tx, &hint_tx, &mut manager).unwrap(),
+            handle_tui_command("quit", &extensions, &status_tx, &hint_tx, &mut manager, &session)
+                .unwrap(),
             TuiCommandResult::Quit
         ));
         assert!(matches!(
-            handle_tui_command("exit", &extensions, &status_tx, &hint_tx, &mut manager).unwrap(),
+            handle_tui_command("exit", &extensions, &status_tx, &hint_tx, &mut manager, &session)
+                .unwrap(),
             TuiCommandResult::Quit
         ));
         assert!(matches!(
-            handle_tui_command("plan", &extensions, &status_tx, &hint_tx, &mut manager).unwrap(),
+            handle_tui_command("plan", &extensions, &status_tx, &hint_tx, &mut manager, &session)
+                .unwrap(),
             TuiCommandResult::Continue
         ));
     }
@@ -745,9 +808,11 @@ mod tests {
         let (status_tx, _status_rx) = mpsc::unbounded_channel();
         let (hint_tx, mut hint_rx) = mpsc::unbounded_channel();
         let mut manager = SessionManager::in_memory();
+        let session = Session::new();
         let extensions = ExtensionRegistry::new();
         assert!(matches!(
-            handle_tui_command("foo", &extensions, &status_tx, &hint_tx, &mut manager).unwrap(),
+            handle_tui_command("foo", &extensions, &status_tx, &hint_tx, &mut manager, &session)
+                .unwrap(),
             TuiCommandResult::Continue
         ));
         assert_eq!(hint_rx.try_recv().unwrap(), "Unknown command: /foo");
@@ -758,13 +823,88 @@ mod tests {
         let (status_tx, _status_rx) = mpsc::unbounded_channel();
         let (hint_tx, _hint_rx) = mpsc::unbounded_channel();
         let mut manager = SessionManager::in_memory();
+        let session = Session::new();
         let extensions = ExtensionRegistry::new();
         let result =
-            handle_tui_command("new", &extensions, &status_tx, &hint_tx, &mut manager).unwrap();
+            handle_tui_command("new", &extensions, &status_tx, &hint_tx, &mut manager, &session)
+                .unwrap();
         let TuiCommandResult::NewSession(fresh) = result else {
             panic!("new session expected");
         };
         assert!(fresh.context().is_empty());
+    }
+
+    #[test]
+    fn fork_command_returns_forked_result() {
+        let (status_tx, _status_rx) = mpsc::unbounded_channel();
+        let (hint_tx, mut hint_rx) = mpsc::unbounded_channel();
+        let mut manager = SessionManager::in_memory();
+        let mut session = manager.create().unwrap();
+        session.append(AgentMessage::user("seed"));
+        let extensions = ExtensionRegistry::new();
+        let result = handle_tui_command(
+            "fork",
+            &extensions,
+            &status_tx,
+            &hint_tx,
+            &mut manager,
+            &session,
+        )
+        .unwrap();
+        let TuiCommandResult::Forked(forked) = result else {
+            panic!("fork result expected");
+        };
+        assert_eq!(forked.session.context(), vec![AgentMessage::user("seed")]);
+        assert!(hint_rx.try_recv().is_err(), "no hint on success");
+    }
+
+    #[test]
+    fn fork_command_reports_error_as_hint() {
+        let (status_tx, _status_rx) = mpsc::unbounded_channel();
+        let (hint_tx, mut hint_rx) = mpsc::unbounded_channel();
+        let mut manager = SessionManager::in_memory();
+        let session = Session::new();
+        let extensions = ExtensionRegistry::new();
+        let result = handle_tui_command(
+            "fork",
+            &extensions,
+            &status_tx,
+            &hint_tx,
+            &mut manager,
+            &session,
+        )
+        .unwrap();
+        assert!(matches!(result, TuiCommandResult::Continue));
+        let hint = hint_rx.try_recv().unwrap();
+        assert!(hint.contains("nothing to fork"), "unexpected hint: {hint}");
+    }
+
+    #[tokio::test]
+    async fn lineage_command_writes_to_info_not_hint() {
+        let (hint_tx, mut hint_rx) = mpsc::unbounded_channel();
+        let (model_info_tx, mut model_info_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut manager = SessionManager::in_memory();
+        let mut session = manager.create().unwrap();
+        session.append(AgentMessage::user("hello"));
+        let provider = tc_ai::OpenAiProvider::new("http://localhost", "k");
+        let model = Model::new("m", "fake");
+        let handled = handle_session_command(
+            "lineage",
+            &hint_tx,
+            &mut manager,
+            &mut session,
+            &provider,
+            &model,
+            CancellationToken::new(),
+            &events_tx,
+            &model_info_tx,
+        )
+        .await
+        .unwrap();
+        assert!(handled);
+        assert!(model_info_rx.try_recv().unwrap().contains("Root session"));
+        assert!(hint_rx.try_recv().is_err(), "lineage must not use hint channel");
     }
 
     fn resume_temp_root(name: &str) -> PathBuf {

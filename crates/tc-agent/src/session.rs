@@ -1,5 +1,6 @@
 //! 会话：只追加的 JSONL 树，支持分支与活动路径回溯。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use sha2::{Digest, Sha256};
 use tc_core::AgentMessage;
 use tc_core::model::ContentBlock;
 use thiserror::Error;
+use tracing::warn;
 
 use tc_config::{self, Env, Profile};
 
@@ -44,6 +46,128 @@ pub enum SessionError {
     /// 文件读写失败。
     #[error("session io error: {0}")]
     Io(#[from] io::Error),
+    /// 当前会话为空，无法分叉。
+    #[error("nothing to fork: session is empty")]
+    NothingToFork,
+    /// 落盘管理器没有当前会话文件。
+    #[error("no session file for current session")]
+    NoSessionFile,
+}
+
+/// 一条分叉血缘：写入 `lineage/<child_id>.json`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineageRecord {
+    /// 父会话 id（文件 stem）。
+    pub parent_id: String,
+    /// fork 点在父会话内的 entry id。
+    pub fork_node_id: String,
+    /// 分叉时间（毫秒时间戳）。
+    pub created_ms: u64,
+}
+
+/// 血缘索引：扫描 `lineage/` 目录构建，避免整图读改写。
+#[derive(Debug, Clone, Default)]
+pub struct LineageIndex(HashMap<String, LineageRecord>);
+
+impl LineageIndex {
+    /// 从会话根目录加载血缘；空 root、目录缺失、单条损坏均 fail-open。
+    pub fn load(root: &Path) -> Self {
+        let mut map = HashMap::new();
+        if root.as_os_str().is_empty() {
+            return Self(map);
+        }
+        let dir = root.join("lineage");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Self(map);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                continue;
+            }
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    warn!(path = %path.display(), error = %error, "failed to read lineage record");
+                    continue;
+                }
+            };
+            let Some(stem) = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            match serde_json::from_str::<LineageRecord>(&text) {
+                Ok(record) => {
+                    map.insert(stem, record);
+                }
+                Err(error) => {
+                    warn!(path = %path.display(), error = %error, "failed to parse lineage record");
+                }
+            }
+        }
+        Self(map)
+    }
+
+    /// 查询指定子会话的血缘。
+    pub fn parent_of(&self, child_id: &str) -> Option<&LineageRecord> {
+        self.0.get(child_id)
+    }
+
+    /// 反推某父会话的所有子会话，返回 `(child_id, fork_node_id)`，按分叉时间、id 升序。
+    pub fn children_of(&self, parent_id: &str) -> Vec<(String, String)> {
+        let mut children: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(_, record)| record.parent_id == parent_id)
+            .map(|(child, record)| {
+                (
+                    record.created_ms,
+                    child.clone(),
+                    record.fork_node_id.clone(),
+                )
+            })
+            .collect();
+        children.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        children
+            .into_iter()
+            .map(|(_, child, fork_node)| (child, fork_node))
+            .collect()
+    }
+}
+
+/// 写入单条血缘记录到 `lineage/<child_id>.json`。
+pub(crate) fn save_lineage(
+    root: &Path,
+    child_id: &str,
+    record: &LineageRecord,
+) -> Result<(), SessionError> {
+    if root.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let text = serde_json::to_string(record)?;
+    let path = root.join("lineage").join(format!("{child_id}.json"));
+    crate::fsutil::atomic_write(&path, &text)?;
+    Ok(())
+}
+
+/// 一次分叉的结果，错误随结果返回给调用方。
+#[derive(Debug, Clone)]
+pub struct ForkResult {
+    /// 分叉出的子会话。
+    pub session: Session,
+    /// 子会话 id。
+    pub child_id: String,
+    /// 父会话 id（内存管理器为空串）。
+    pub parent_id: String,
+    /// fork 点在父会话内的 entry id。
+    pub fork_node_id: String,
+    /// 血缘写入失败的错误文本；成功为 None。
+    pub lineage_error: Option<String>,
 }
 
 /// 只追加的会话树。
@@ -374,6 +498,71 @@ impl SessionManager {
         self.current.as_deref()
     }
 
+    /// 加载血缘索引；空 root 返回默认值。
+    pub fn lineage(&self) -> LineageIndex {
+        LineageIndex::load(&self.root)
+    }
+
+    /// 从当前会话分叉出新会话：只复制活动路径，血缘写失败按 fail-open 处理。
+    pub fn fork(&mut self, session: &Session) -> Result<ForkResult, SessionError> {
+        if session.is_empty() {
+            return Err(SessionError::NothingToFork);
+        }
+        let parent_id = match &self.current {
+            Some(path) => path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .ok_or(SessionError::NoSessionFile)?,
+            None if self.root.as_os_str().is_empty() => String::new(),
+            None => return Err(SessionError::NoSessionFile),
+        };
+        let fork_node_id = session.leaf().unwrap_or_default().to_owned();
+        self.save(session)?;
+
+        let mut child = Session::new();
+        for message in session.context() {
+            child.append(message);
+        }
+
+        if self.root.as_os_str().is_empty() {
+            return Ok(ForkResult {
+                session: child,
+                child_id: new_session_file_id(),
+                parent_id,
+                fork_node_id,
+                lineage_error: None,
+            });
+        }
+
+        let child_id = new_session_file_id();
+        let old_current = self.current.clone();
+        let path = self.root.join(format!("{child_id}.jsonl"));
+        self.current = Some(path);
+        if let Err(error) = self.save(&child) {
+            self.current = old_current;
+            return Err(error);
+        }
+        let record = LineageRecord {
+            parent_id: parent_id.clone(),
+            fork_node_id: fork_node_id.clone(),
+            created_ms: now_ms(),
+        };
+        let lineage_error = match save_lineage(&self.root, &child_id, &record) {
+            Ok(()) => None,
+            Err(error) => {
+                warn!(child_id = %child_id, error = %error, "failed to write lineage record");
+                Some(error.to_string())
+            }
+        };
+        Ok(ForkResult {
+            session: child,
+            child_id,
+            parent_id,
+            fork_node_id,
+            lineage_error,
+        })
+    }
+
     /// 删除最后活动时间超过保留天数的会话，返回删除数量。
     pub fn prune(&self, keep_days: usize) -> Result<usize, SessionError> {
         if self.root.as_os_str().is_empty() {
@@ -381,6 +570,7 @@ impl SessionManager {
         }
         let cutoff = SystemTime::now() - Duration::from_secs(keep_days as u64 * 86_400);
         let mut removed = 0;
+        let mut removed_ids = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.root) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -400,9 +590,19 @@ impl SessionManager {
                     continue;
                 };
                 if modified < cutoff && fs::remove_file(&path).is_ok() {
+                    if let Some(id) = path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                    {
+                        removed_ids.push(id);
+                    }
                     removed += 1;
                 }
             }
+        }
+        for id in removed_ids {
+            let lineage_path = self.root.join("lineage").join(format!("{id}.json"));
+            let _ = fs::remove_file(lineage_path);
         }
         Ok(removed)
     }
@@ -787,5 +987,257 @@ mod tests {
         assert_eq!(session.last_activity_ms(), 0);
         assert_eq!(session.message_count(), 0);
         assert_eq!(session.tool_call_count(), 0);
+    }
+
+    fn fork_root(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("toycode-fork-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn fork_rejects_empty_session() {
+        let mut manager = SessionManager::in_memory();
+        let session = Session::new();
+        assert!(matches!(
+            manager.fork(&session),
+            Err(SessionError::NothingToFork)
+        ));
+    }
+
+    #[test]
+    fn fork_without_session_file_returns_error() {
+        let root = fork_root("no-file");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root);
+        let mut session = Session::new();
+        session.append(user("hello"));
+        assert!(matches!(
+            manager.fork(&session),
+            Err(SessionError::NoSessionFile)
+        ));
+    }
+
+    #[test]
+    fn fork_copies_only_active_branch() {
+        let root = fork_root("active-branch");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut parent = manager.create().unwrap();
+        let base = parent.append(user("base"));
+        let _sibling = parent
+            .append_child(Some(base.as_str()), user("sibling"))
+            .unwrap();
+        let active = parent
+            .append_child(Some(base.as_str()), user("active"))
+            .unwrap();
+        parent.switch(&active).unwrap();
+        manager.save(&parent).unwrap();
+
+        let result = manager.fork(&parent).unwrap();
+        assert_eq!(result.session.context(), vec![user("base"), user("active")]);
+        assert_eq!(
+            result.session.entries().len(),
+            2,
+            "sibling branch must not be copied"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn children_of_breaks_ties_by_child_id() {
+        let root = fork_root("ties");
+        let _ = std::fs::remove_dir_all(&root);
+        let z_record = LineageRecord {
+            parent_id: "p".into(),
+            fork_node_id: "z".into(),
+            created_ms: 7,
+        };
+        let a_record = LineageRecord {
+            parent_id: "p".into(),
+            fork_node_id: "a".into(),
+            created_ms: 7,
+        };
+        save_lineage(&root, "z-child", &z_record).unwrap();
+        save_lineage(&root, "a-child", &a_record).unwrap();
+        let children = LineageIndex::load(&root).children_of("p");
+        assert_eq!(
+            children,
+            vec![
+                ("a-child".to_owned(), "a".to_owned()),
+                ("z-child".to_owned(), "z".to_owned())
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_copies_active_path_and_preserves_parent() {
+        let root = fork_root("copy");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut parent = manager.create().unwrap();
+        parent.append(user("first"));
+        parent.append(user("second"));
+        manager.save(&parent).unwrap();
+        let parent_path = manager.current_path().unwrap().to_owned();
+        let before = std::fs::read(&parent_path).unwrap();
+        let parent_id = manager
+            .current_path()
+            .and_then(|path| path.file_stem())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let result = manager.fork(&parent).unwrap();
+        assert_eq!(result.session.context(), parent.context());
+        assert_ne!(result.child_id, parent_id);
+        assert_eq!(result.parent_id, parent_id);
+        assert!(result.lineage_error.is_none());
+        assert_eq!(
+            std::fs::read(&parent_path).unwrap(),
+            before,
+            "parent file unchanged"
+        );
+        assert_eq!(
+            manager.current_path().unwrap().file_stem().unwrap(),
+            result.child_id.as_str()
+        );
+
+        let lineage = manager.lineage();
+        let record = lineage.parent_of(&result.child_id).unwrap();
+        assert_eq!(record.parent_id, parent_id);
+        assert_eq!(record.fork_node_id, result.fork_node_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_twice_yields_sorted_children() {
+        let root = fork_root("twice");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut parent = manager.create().unwrap();
+        parent.append(user("seed"));
+        let parent_id = manager
+            .current_path()
+            .and_then(|path| path.file_stem())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let first = manager.fork(&parent).unwrap();
+        // fork 后 current 指向 child，需切回父会话才能再次从同一父分叉。
+        manager
+            .open(&root.join(format!("{parent_id}.jsonl")))
+            .unwrap();
+        let second = manager.fork(&parent).unwrap();
+        let lineage = manager.lineage();
+        let children = lineage.children_of(&parent_id);
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().any(|(id, _)| id == &first.child_id));
+        assert!(children.iter().any(|(id, _)| id == &second.child_id));
+        let mut expected: Vec<(u64, String)> = children
+            .iter()
+            .map(|(id, _)| (lineage.parent_of(id).unwrap().created_ms, id.clone()))
+            .collect();
+        expected.sort();
+        let expected_ids: Vec<String> = expected.into_iter().map(|(_, id)| id).collect();
+        let actual_ids: Vec<String> = children.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "children sorted by (created_ms, child_id)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_memory_fork_returns_placeholder_id_without_writing() {
+        let mut manager = SessionManager::in_memory();
+        let mut session = manager.create().unwrap();
+        session.append(user("hello"));
+        let result = manager.fork(&session).unwrap();
+        assert!(!result.child_id.is_empty());
+        assert!(result.parent_id.is_empty());
+        assert!(result.lineage_error.is_none());
+        assert_eq!(result.session.context(), vec![user("hello")]);
+        assert!(manager.list().unwrap().is_empty());
+        assert!(manager.current_path().is_none());
+    }
+
+    #[test]
+    fn lineage_load_fails_open_on_corrupt_record() {
+        let root = fork_root("corrupt");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("lineage");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.json"), "not json").unwrap();
+        let record = LineageRecord {
+            parent_id: "p".into(),
+            fork_node_id: "n".into(),
+            created_ms: 1,
+        };
+        save_lineage(&root, "good", &record).unwrap();
+        let index = LineageIndex::load(&root);
+        assert!(index.parent_of("bad").is_none());
+        assert_eq!(index.parent_of("good").unwrap(), &record);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lineage_write_error_is_fail_open() {
+        let root = fork_root("lineage-fail");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut session = manager.create().unwrap();
+        session.append(user("hello"));
+        manager.save(&session).unwrap(); // 先建出 root 目录与父会话文件
+        // 把 lineage 做成普通文件，使 atomic_write 的 create_dir_all 失败。
+        std::fs::write(root.join("lineage"), "not a dir").unwrap();
+        let parent_path = manager.current_path().unwrap().to_owned();
+        let result = manager.fork(&session).unwrap();
+        assert!(result.lineage_error.is_some());
+        assert_eq!(
+            manager.current_path().unwrap().file_stem().unwrap(),
+            result.child_id.as_str()
+        );
+        assert!(
+            Session::load_from(&parent_path).is_ok(),
+            "parent still intact"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_removes_only_child_lineage_records() {
+        let root = fork_root("prune");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut manager = SessionManager::with_root(root.clone());
+        let mut child = manager.create().unwrap();
+        child.append(user("child"));
+        manager.save(&child).unwrap();
+        let child_id = manager
+            .current_path()
+            .and_then(|path| path.file_stem())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let record = LineageRecord {
+            parent_id: "missing-parent".into(),
+            fork_node_id: "n".into(),
+            created_ms: 1,
+        };
+        save_lineage(&root, &child_id, &record).unwrap();
+        let expired = SystemTime::now() - Duration::from_secs(8 * 86_400);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(root.join(format!("{child_id}.jsonl")))
+            .unwrap();
+        file.set_modified(expired).unwrap();
+
+        assert_eq!(manager.prune(7).unwrap(), 1);
+        assert!(
+            !root
+                .join("lineage")
+                .join(format!("{child_id}.json"))
+                .exists()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
