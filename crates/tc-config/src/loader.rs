@@ -597,7 +597,8 @@ reasoning_effort = "low"
         let root = temp_dir("missing");
         let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
         assert!(matches!(error, ConfigError::NotFound(_)));
-        assert!(error.to_string().contains(".dev/config"));
+        let searched = std::path::Path::new(".dev").join("config");
+        assert!(error.to_string().contains(&searched.display().to_string()));
         let _ = fs::remove_dir_all(&root);
     }
 
