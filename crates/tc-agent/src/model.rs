@@ -268,7 +268,7 @@ pub(crate) async fn apply_model_command(
     info_tx: &mpsc::UnboundedSender<String>,
     notice_tx: &mpsc::UnboundedSender<String>,
     events: &mpsc::UnboundedSender<AgentEvent>,
-) {
+) -> Option<tc_config::ModelSelection> {
     let arg = arg.trim();
     let cached = if arg.is_empty() {
         None
@@ -288,7 +288,7 @@ pub(crate) async fn apply_model_command(
             status.as_deref().unwrap_or(""),
             model_ui_tx,
         );
-        return;
+        return None;
     }
     let choice = cached.or_else(|| tc_config::find_model_choice(choices, arg).ok().cloned());
     match choice {
@@ -304,18 +304,26 @@ pub(crate) async fn apply_model_command(
                 let _ = events.send(AgentEvent::ModelSwitched {
                     model: format!("{}/{}", model.provider, model.id),
                 });
+                Some(tc_config::ModelSelection {
+                    provider: choice.provider.clone(),
+                    model: choice.model.id.clone(),
+                })
             }
             Err(error) => {
                 let _ = notice_tx.send(error.to_string());
+                None
             }
         },
-        None => open_model_selector(
-            choices,
-            model,
-            arg,
-            status.as_deref().unwrap_or(""),
-            model_ui_tx,
-        ),
+        None => {
+            open_model_selector(
+                choices,
+                model,
+                arg,
+                status.as_deref().unwrap_or(""),
+                model_ui_tx,
+            );
+            None
+        }
     }
 }
 
@@ -328,7 +336,7 @@ pub(crate) fn select_model_runtime(
     info_tx: &mpsc::UnboundedSender<String>,
     notice_tx: &mpsc::UnboundedSender<String>,
     events: &mpsc::UnboundedSender<AgentEvent>,
-) {
+) -> Option<tc_config::ModelSelection> {
     match tc_config::find_model_choice(choices, spec) {
         Ok(choice) => match runtime_from_choice(choice) {
             Ok((next_provider, next_model)) => {
@@ -342,13 +350,19 @@ pub(crate) fn select_model_runtime(
                 let _ = events.send(AgentEvent::ModelSwitched {
                     model: format!("{}/{}", model.provider, model.id),
                 });
+                Some(tc_config::ModelSelection {
+                    provider: choice.provider.clone(),
+                    model: choice.model.id.clone(),
+                })
             }
             Err(error) => {
                 let _ = notice_tx.send(error.to_string());
+                None
             }
         },
         Err(error) => {
             let _ = notice_tx.send(error.to_string());
+            None
         }
     }
 }
@@ -509,19 +523,22 @@ mod tests {
         };
         let env = tc_config::Env::default();
 
-        apply_model_command(
-            "",
-            &config,
-            &env,
-            &mut choices,
-            &mut provider,
-            &mut model,
-            &model_ui_tx,
-            &info_tx,
-            &notice_tx,
-            &events_tx,
-        )
-        .await;
+        assert!(
+            apply_model_command(
+                "",
+                &config,
+                &env,
+                &mut choices,
+                &mut provider,
+                &mut model,
+                &model_ui_tx,
+                &info_tx,
+                &notice_tx,
+                &events_tx,
+            )
+            .await
+            .is_none()
+        );
         match model_ui_rx.recv().await.unwrap() {
             ModelUi::Open {
                 choices, search, ..
@@ -535,19 +552,25 @@ mod tests {
         assert!(notice_rx.try_recv().is_err());
         assert!(events_rx.try_recv().is_err());
 
-        apply_model_command(
-            "b/two",
-            &config,
-            &env,
-            &mut choices,
-            &mut provider,
-            &mut model,
-            &model_ui_tx,
-            &info_tx,
-            &notice_tx,
-            &events_tx,
-        )
-        .await;
+        assert_eq!(
+            apply_model_command(
+                "b/two",
+                &config,
+                &env,
+                &mut choices,
+                &mut provider,
+                &mut model,
+                &model_ui_tx,
+                &info_tx,
+                &notice_tx,
+                &events_tx,
+            )
+            .await,
+            Some(tc_config::ModelSelection {
+                provider: "b".to_owned(),
+                model: "two".to_owned(),
+            })
+        );
         assert_eq!(model.id, "two");
         assert_eq!(model.provider, "b");
         assert!(
@@ -563,19 +586,22 @@ mod tests {
             AgentEvent::ModelSwitched { model } if model == "b/two"
         ));
 
-        apply_model_command(
-            "missing",
-            &config,
-            &env,
-            &mut choices,
-            &mut provider,
-            &mut model,
-            &model_ui_tx,
-            &info_tx,
-            &notice_tx,
-            &events_tx,
-        )
-        .await;
+        assert!(
+            apply_model_command(
+                "missing",
+                &config,
+                &env,
+                &mut choices,
+                &mut provider,
+                &mut model,
+                &model_ui_tx,
+                &info_tx,
+                &notice_tx,
+                &events_tx,
+            )
+            .await
+            .is_none()
+        );
         match model_ui_rx.recv().await.unwrap() {
             ModelUi::Open { search, .. } => assert_eq!(search, "missing"),
             ModelUi::Update { .. } => panic!("selector should open"),

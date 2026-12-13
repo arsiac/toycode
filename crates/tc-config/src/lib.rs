@@ -56,10 +56,15 @@ pub const DEFAULT_REASONING: bool = true;
 mod loader;
 mod model_ref;
 mod paths;
+pub mod selection;
 
 pub use loader::{load, parse_env_file};
 pub use model_ref::find_model_choice;
 pub use paths::{cache_dir, config_dirs, config_file_path, data_dir};
+pub use selection::{
+    CliSelection, ModelSelection, ResolvedSelection, load_selection, resolve_selection,
+    save_selection,
+};
 
 /// 配置目录选择的构建类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,9 +295,6 @@ pub enum ConfigError {
     /// 配置中没有 provider。
     #[error("no providers configured")]
     NoProviders,
-    /// 未设置默认 provider。
-    #[error("no default provider set; configure default or pass --provider")]
-    DefaultMissing,
     /// 指定的 provider 不存在。
     #[error("provider not found: {0}")]
     ProviderNotFound(String),
@@ -371,14 +373,15 @@ impl Config {
         if self.providers.is_empty() {
             return Err(ConfigError::NoProviders);
         }
-        let selected = match id {
-            Some(id) => id.to_owned(),
-            None => match &self.defaults.provider {
-                Some(default) => default.clone(),
-                None if self.providers.len() == 1 => self.providers.keys().next().unwrap().clone(),
-                None => return Err(ConfigError::DefaultMissing),
+        let selected = selection::resolve_selection(
+            self,
+            CliSelection {
+                provider: id.map(str::to_owned),
+                ..CliSelection::default()
             },
-        };
+            None,
+        )
+        .provider;
         let entry = self
             .providers
             .get(&selected)

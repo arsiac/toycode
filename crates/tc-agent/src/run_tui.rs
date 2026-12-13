@@ -132,7 +132,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                 Some(UiInput::Prompt(prompt)) => prompt,
                 Some(UiInput::Command(command)) => {
                     if let Some(arg) = model_arg(&command) {
-                        apply_model_command(
+                        let switched = apply_model_command(
                             arg,
                             config,
                             env,
@@ -145,8 +145,11 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                             &events_tx,
                         )
                         .await;
+                        if let Some(selection) = switched {
+                            tc_config::save_selection(Profile::current(), env, &selection);
+                        }
                     } else if let Some(spec) = command.strip_prefix("model-select ") {
-                        select_model_runtime(
+                        let switched = select_model_runtime(
                             spec.trim(),
                             choices,
                             &mut provider,
@@ -155,6 +158,9 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                             &notice_tx,
                             &events_tx,
                         );
+                        if let Some(selection) = switched {
+                            tc_config::save_selection(Profile::current(), env, &selection);
+                        }
                     } else if command == "resume" {
                         let (sessions, paths, status) = collect_resume_sessions(&manager);
                         // 抽屉打开即预览最新会话，左侧立刻显示其真实历史。
@@ -501,7 +507,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         }
         // 运行中的多条 /model 按到达顺序依次应用。
         while let Some(arg) = pending_switch.pop_front() {
-            apply_model_command(
+            let switched = apply_model_command(
                 &arg,
                 config,
                 env,
@@ -514,6 +520,9 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                 &events_tx,
             )
             .await;
+            if let Some(selection) = switched {
+                tc_config::save_selection(Profile::current(), env, &selection);
+            }
         }
         let _ = status_tx.send(extensions.active_tool_names());
         let _ = info_tx.send(FooterInfo {

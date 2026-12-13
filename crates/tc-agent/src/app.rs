@@ -347,6 +347,21 @@ fn setup_error(env: &Env) -> Box<dyn Error> {
     .into()
 }
 
+/// 按选择结果从目录选出启动模型，记忆来源失效时回退。
+fn choose_start_model<'a>(
+    choices: &'a [tc_config::ModelChoice],
+    selection: &tc_config::ResolvedSelection,
+) -> Result<&'a tc_config::ModelChoice, Box<dyn Error>> {
+    match select_choice(choices, &selection.provider, selection.model.as_deref()) {
+        Ok(choice) => Ok(choice),
+        Err(error) if selection.model_from_memory => {
+            warn!(error = %error, "remembered model unavailable, falling back");
+            select_choice(choices, &selection.provider, None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// 启动入口：解析参数并选择输出模式。
 pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), Box<dyn Error>> {
     if config.providers.is_empty() {
@@ -357,30 +372,22 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
         };
     }
     let mut choices = config.model_choices(env);
-    let provider_id = options
-        .provider
-        .clone()
-        .or_else(|| config.defaults.provider.clone())
-        .or_else(|| {
-            (config.providers.len() == 1).then(|| config.providers.keys().next().unwrap().clone())
-        })
-        .ok_or(tc_config::ConfigError::DefaultMissing)?;
+    let remembered = tc_config::load_selection(Profile::current(), env);
+    let selection = tc_config::resolve_selection(
+        config,
+        tc_config::CliSelection {
+            provider: options.provider.clone(),
+            model: options.model.clone(),
+        },
+        remembered.as_ref(),
+    );
+    let provider_id = selection.provider.clone();
     if !config.providers.contains_key(&provider_id) {
         return Err(tc_config::ConfigError::ProviderNotFound(provider_id).into());
     }
     let status = refresh_catalog(config, env, &mut choices, Some(&provider_id)).await;
     debug!(status = %status, provider = %provider_id, "model catalog snapshot ready");
-    let requested = options
-        .model
-        .clone()
-        .or_else(|| {
-            config
-                .providers
-                .get(&provider_id)
-                .and_then(|entry| entry.default_model.clone())
-        })
-        .or_else(|| config.defaults.model.clone());
-    let choice = select_choice(&choices, &provider_id, requested.as_deref())?;
+    let choice = choose_start_model(&choices, &selection)?;
     if choice.kind != "openai" {
         warn!(kind = %choice.kind, "unsupported provider kind");
         return Err(format!("unsupported provider kind: {}", choice.kind).into());
@@ -475,6 +482,69 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("No provider configured"));
+    }
+
+    fn test_choice(provider: &str, model: &str) -> tc_config::ModelChoice {
+        tc_config::ModelChoice {
+            provider: provider.to_owned(),
+            provider_name: provider.to_owned(),
+            kind: "openai".to_owned(),
+            base_url: "http://localhost".to_owned(),
+            timeout: 30,
+            api_key: Some("key".to_owned()),
+            default: false,
+            model: tc_config::ModelEntry {
+                id: model.to_owned(),
+                context_window: 8192,
+                reasoning: false,
+                reasoning_effort: None,
+            },
+        }
+    }
+
+    #[test]
+    fn choose_start_model_selects_requested_model() {
+        let choices = vec![
+            test_choice("local", "first"),
+            test_choice("local", "second"),
+        ];
+        let selection = tc_config::ResolvedSelection {
+            provider: "local".to_owned(),
+            model: Some("second".to_owned()),
+            model_from_memory: true,
+        };
+        assert_eq!(
+            choose_start_model(&choices, &selection).unwrap().model.id,
+            "second"
+        );
+    }
+
+    #[test]
+    fn choose_start_model_falls_back_for_stale_memory() {
+        let choices = vec![
+            test_choice("local", "first"),
+            test_choice("local", "second"),
+        ];
+        let selection = tc_config::ResolvedSelection {
+            provider: "local".to_owned(),
+            model: Some("stale".to_owned()),
+            model_from_memory: true,
+        };
+        assert_eq!(
+            choose_start_model(&choices, &selection).unwrap().model.id,
+            "first"
+        );
+    }
+
+    #[test]
+    fn choose_start_model_reports_stale_explicit_model() {
+        let choices = vec![test_choice("local", "first")];
+        let selection = tc_config::ResolvedSelection {
+            provider: "local".to_owned(),
+            model: Some("stale".to_owned()),
+            model_from_memory: false,
+        };
+        assert!(choose_start_model(&choices, &selection).is_err());
     }
 
     struct NamedTool(&'static str);
