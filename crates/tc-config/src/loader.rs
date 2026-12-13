@@ -9,7 +9,7 @@ use super::{
     CONFIG_FILE, Config, ConfigError, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS, DEFAULT_LOG_LEVEL,
     DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS,
     DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig, ModelEntry, Profile,
-    ProviderEntry, SessionConfig,
+    ProviderEntry, SessionConfig, ToolsConfig,
 };
 
 /// 在候选目录中查找并加载第一份存在的配置。
@@ -61,6 +61,12 @@ pub fn load(profile: Profile, env: &super::Env) -> Result<Config, ConfigError> {
             },
             None => DisplayConfig::default(),
         };
+        let tools = raw
+            .tools
+            .map_or_else(ToolsConfig::default, |value| ToolsConfig {
+                enabled: value.enabled.unwrap_or_default(),
+                disabled: value.disabled.unwrap_or_default(),
+            });
         let mut providers = BTreeMap::new();
         for (id, entry) in raw.provider {
             if entry.model.is_some() {
@@ -112,6 +118,7 @@ pub fn load(profile: Profile, env: &super::Env) -> Result<Config, ConfigError> {
             logging,
             session,
             display,
+            tools,
             providers,
         });
     }
@@ -159,6 +166,7 @@ struct RawConfig {
     logging: Option<RawLogging>,
     session: Option<RawSession>,
     display: Option<RawDisplay>,
+    tools: Option<RawTools>,
     provider: BTreeMap<String, RawProvider>,
 }
 
@@ -195,6 +203,12 @@ struct RawSession {
 #[derive(Debug, Deserialize)]
 struct RawDisplay {
     thinking: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTools {
+    enabled: Option<Vec<String>>,
+    disabled: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,6 +381,24 @@ mod tests {
                 .display
                 .thinking
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tools_config_defaults_and_overrides() {
+        let root = temp_dir("tools-config");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert!(config.tools.enabled.is_empty());
+        assert!(config.tools.disabled.is_empty());
+
+        let text = format!("{MULTI}\n[tools]\nenabled = ['powershell']\ndisabled = ['bash']\n");
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.tools.enabled, ["powershell"]);
+        assert_eq!(config.tools.disabled, ["bash"]);
         let _ = fs::remove_dir_all(&root);
     }
 

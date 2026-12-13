@@ -222,6 +222,15 @@ impl Default for DisplayConfig {
     }
 }
 
+/// 内置工具的启用与停用配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolsConfig {
+    /// 显式启用的工具名，优先于平台默认与停用列表。
+    pub enabled: Vec<String>,
+    /// 从平台默认集中停用的工具名。
+    pub disabled: Vec<String>,
+}
+
 /// 完整的运行配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -233,6 +242,8 @@ pub struct Config {
     pub session: SessionConfig,
     /// 显示配置。
     pub display: DisplayConfig,
+    /// 工具启用与停用配置。
+    pub tools: ToolsConfig,
     /// provider 配置集合。
     pub providers: BTreeMap<String, ProviderEntry>,
 }

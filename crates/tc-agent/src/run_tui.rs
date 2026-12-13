@@ -19,6 +19,7 @@ use tracing::error;
 
 use crate::app::{
     build_transform, find_previous_summary, git_branch, lineage_text, load_session, short_cwd,
+    tool_summary,
 };
 use crate::compact;
 use crate::model::{apply_model_command, model_arg, select_model_runtime};
@@ -48,6 +49,7 @@ pub(crate) async fn run_tui_mode(
     let (hint_tx, hint_rx) = mpsc::unbounded_channel::<String>();
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<String>>();
     let _ = status_tx.send(extensions.active_tool_names());
+    let summary = tool_summary(&extensions);
     let home = env.vars.get("HOME").or_else(|| env.vars.get("USERPROFILE"));
     let cwd_path = env.cwd.as_deref();
     let cwd = cwd_path
@@ -83,6 +85,10 @@ pub(crate) async fn run_tui_mode(
         if !history.is_empty() {
             let _ = session_ui_tx.send(SessionUi::Loaded(history));
         }
+    } else {
+        let _ = session_ui_tx.send(SessionUi::Reset {
+            tool_summary: summary.clone(),
+        });
     }
     let _ = info_tx.send(FooterInfo {
         context_window: model.context_window as u64,
@@ -216,7 +222,9 @@ pub(crate) async fn run_tui_mode(
                             TuiCommandResult::Continue => continue,
                             TuiCommandResult::NewSession(fresh) => {
                                 session = fresh;
-                                let _ = session_ui_tx.send(SessionUi::Reset);
+                                let _ = session_ui_tx.send(SessionUi::Reset {
+                                    tool_summary: summary.clone(),
+                                });
                                 let _ = info_tx.send(FooterInfo {
                                     context_window: model.context_window as u64,
                                     context_tokens: 0,

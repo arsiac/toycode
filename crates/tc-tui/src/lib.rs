@@ -98,8 +98,11 @@ pub enum ResumeUi {
 
 /// 产品层发给 TUI 的会话切换消息。
 pub enum SessionUi {
-    /// 清空 transcript 并显示欢迎语。
-    Reset,
+    /// 清空 transcript、显示欢迎语并追加工具清单。
+    Reset {
+        /// 欢迎区展示的工具摘要文本。
+        tool_summary: String,
+    },
     /// 用给定历史整体替换 transcript。
     Loaded(Vec<AgentMessage>),
 }

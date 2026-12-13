@@ -1,4 +1,4 @@
-//! 默认四工具：read / write / edit / bash。
+//! 内置工具：read / write / edit，shell 类按平台默认 bash 或 powershell。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -217,10 +217,72 @@ impl ToolDefinition for EditTool {
 }
 
 #[derive(Debug, Deserialize)]
-struct BashArgs {
+struct ShellArgs {
     command: String,
     #[serde(default)]
     timeout: Option<u64>,
+}
+
+const SHELL_SCHEMA: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}"#;
+
+/// 返回 shell 类工具共用的参数 schema。
+fn shell_parameters() -> &'static Value {
+    static SCHEMA_VALUE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SHELL_SCHEMA).expect("valid schema"))
+}
+
+/// 运行 shell 命令：捕获输出，支持取消与超时；spawn 失败时附加 spawn_hint。
+async fn run_shell(
+    program: &str,
+    prefix: &[&str],
+    arguments: &Value,
+    cancel: CancellationToken,
+    spawn_hint: &str,
+) -> ToolResult {
+    let args: ShellArgs = match parse(arguments) {
+        Ok(args) => args,
+        Err(result) => return result,
+    };
+    let timeout = Duration::from_secs(args.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT_SECS));
+    let mut command = Command::new(program);
+    command.kill_on_drop(true);
+    let child = match command
+        .args(prefix)
+        .arg(&args.command)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return ToolResult::error(format!("spawn failed: {error}{spawn_hint}"));
+        }
+    };
+
+    let output = tokio::select! {
+        _ = cancel.cancelled() => return ToolResult::error("command cancelled"),
+        _ = tokio::time::sleep(timeout) => {
+            return ToolResult::error(format!("command timed out after {}s", timeout.as_secs()));
+        }
+        result = child.wait_with_output() => {
+            match result {
+                Ok(output) => output,
+                Err(error) => return ToolResult::error(format!("wait failed: {error}")),
+            }
+        }
+    };
+
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        text.push_str("\n[stderr]\n");
+        text.push_str(&stderr);
+    }
+    if !output.status.success() {
+        text.push_str(&format!("\n[exit: {}]", output.status));
+        return ToolResult::error(bound(text));
+    }
+    ToolResult::ok(bound(text))
 }
 
 /// 执行 shell 命令，串行执行并支持取消与超时。
@@ -237,9 +299,7 @@ impl ToolDefinition for BashTool {
     }
 
     fn parameters(&self) -> &Value {
-        const SCHEMA: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}"#;
-        static SCHEMA_VALUE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-        SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
+        shell_parameters()
     }
 
     fn execution_mode(&self) -> ExecutionMode {
@@ -253,49 +313,80 @@ impl ToolDefinition for BashTool {
         cancel: CancellationToken,
         _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
     ) -> ToolResult {
-        let args: BashArgs = match parse(&arguments) {
-            Ok(args) => args,
-            Err(result) => return result,
-        };
-        let timeout = Duration::from_secs(args.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT_SECS));
-        let mut command = Command::new("sh");
-        command.kill_on_drop(true);
-        let child = match command
-            .arg("-c")
-            .arg(&args.command)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => return ToolResult::error(format!("spawn failed: {error}")),
-        };
-
-        let output = tokio::select! {
-            _ = cancel.cancelled() => return ToolResult::error("command cancelled"),
-            _ = tokio::time::sleep(timeout) => {
-                return ToolResult::error(format!("command timed out after {}s", timeout.as_secs()));
-            }
-            result = child.wait_with_output() => {
-                match result {
-                    Ok(output) => output,
-                    Err(error) => return ToolResult::error(format!("wait failed: {error}")),
-                }
-            }
-        };
-
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.is_empty() {
-            text.push_str("\n[stderr]\n");
-            text.push_str(&stderr);
-        }
-        if !output.status.success() {
-            text.push_str(&format!("\n[exit: {}]", output.status));
-            return ToolResult::error(bound(text));
-        }
-        ToolResult::ok(bound(text))
+        run_shell("sh", &["-c"], &arguments, cancel, "").await
     }
+}
+
+/// 执行 PowerShell 命令：Windows 用系统自带的 powershell.exe，其余平台需安装 pwsh。
+pub struct PowerShellTool;
+
+#[async_trait]
+impl ToolDefinition for PowerShellTool {
+    fn name(&self) -> &str {
+        "powershell"
+    }
+
+    fn description(&self) -> &str {
+        "Run a PowerShell command and return stdout/stderr."
+    }
+
+    fn parameters(&self) -> &Value {
+        shell_parameters()
+    }
+
+    fn execution_mode(&self) -> ExecutionMode {
+        ExecutionMode::Sequential
+    }
+
+    async fn execute(
+        &self,
+        _id: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> ToolResult {
+        run_shell(
+            powershell_program(std::env::consts::OS),
+            &["-NoProfile", "-NonInteractive", "-Command"],
+            &arguments,
+            cancel,
+            "\nhint: install PowerShell Core (pwsh) if the program is missing",
+        )
+        .await
+    }
+}
+
+/// 按平台返回 PowerShell 程序名：Windows 为系统自带的 powershell.exe，其余平台为 pwsh。
+fn powershell_program(os: &str) -> &'static str {
+    if os == "windows" {
+        "powershell.exe"
+    } else {
+        "pwsh"
+    }
+}
+
+/// 按操作系统返回默认启用的内置工具名。
+pub fn default_tool_names(os: &str) -> &'static [&'static str] {
+    if os == "windows" {
+        &["read", "write", "edit", "powershell"]
+    } else {
+        &["read", "write", "edit", "bash"]
+    }
+}
+
+/// 在平台默认之上应用停用与显式启用，计算最终启用集。
+pub fn enabled_tool_names(os: &str, config: &tc_config::ToolsConfig) -> Vec<String> {
+    let mut names: Vec<String> = default_tool_names(os)
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    names.retain(|name| !config.disabled.contains(name));
+    for name in &config.enabled {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 /// 返回默认工具的完整定义。
@@ -305,14 +396,26 @@ pub fn default_definitions() -> Vec<std::sync::Arc<dyn ToolDefinition>> {
         std::sync::Arc::new(WriteTool),
         std::sync::Arc::new(EditTool),
         std::sync::Arc::new(BashTool),
+        std::sync::Arc::new(PowerShellTool),
     ]
 }
 
 /// 创建默认工具注册表，由完整定义投影得到。
 pub fn default_registry() -> tc_core::ToolRegistry {
+    configured_registry(std::env::consts::OS, &tc_config::ToolsConfig::default())
+}
+
+/// 按配置启用集创建工具注册表。
+pub fn configured_registry(os: &str, config: &tc_config::ToolsConfig) -> tc_core::ToolRegistry {
+    let enabled = enabled_tool_names(os, config);
     let mut registry = tc_core::ToolRegistry::new();
     for definition in default_definitions() {
-        registry.register(wrap_tool_definition(definition));
+        if enabled
+            .iter()
+            .any(|name| name.as_str() == definition.name())
+        {
+            registry.register(wrap_tool_definition(definition));
+        }
     }
     registry
 }
@@ -497,6 +600,84 @@ mod tests {
         let result = BashTool
             .execute("b", args(json!({"command": "sleep 5"})), cancel, None)
             .await;
+        assert!(result.is_error);
+        assert!(result.content.contains("cancelled"));
+    }
+
+    #[test]
+    fn default_tool_names_follow_platform() {
+        assert_eq!(
+            default_tool_names("linux"),
+            &["read", "write", "edit", "bash"]
+        );
+        assert_eq!(
+            default_tool_names("windows"),
+            &["read", "write", "edit", "powershell"]
+        );
+    }
+
+    #[test]
+    fn powershell_program_follows_platform() {
+        assert_eq!(powershell_program("windows"), "powershell.exe");
+        assert_eq!(powershell_program("linux"), "pwsh");
+        assert_eq!(powershell_program("macos"), "pwsh");
+    }
+
+    #[test]
+    fn tools_config_overrides_platform_defaults() {
+        let linux = tc_config::ToolsConfig {
+            enabled: vec!["powershell".into()],
+            disabled: vec!["bash".into()],
+        };
+        assert_eq!(
+            enabled_tool_names("linux", &linux),
+            ["read", "write", "edit", "powershell"]
+        );
+
+        let windows = tc_config::ToolsConfig {
+            enabled: vec!["bash".into()],
+            disabled: vec!["powershell".into()],
+        };
+        assert_eq!(
+            enabled_tool_names("windows", &windows),
+            ["read", "write", "edit", "bash"]
+        );
+    }
+
+    #[test]
+    fn enabled_wins_when_both_lists_contain_tool() {
+        let config = tc_config::ToolsConfig {
+            enabled: vec!["bash".into()],
+            disabled: vec!["bash".into()],
+        };
+        assert!(enabled_tool_names("linux", &config).contains(&"bash".to_owned()));
+    }
+
+    #[test]
+    fn configured_registry_exposes_only_enabled_tools() {
+        let config = tc_config::ToolsConfig {
+            enabled: vec!["powershell".into()],
+            disabled: vec!["bash".into()],
+        };
+        let names: Vec<_> = configured_registry("linux", &config)
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert!(names.contains(&"powershell".to_owned()));
+        assert!(!names.contains(&"bash".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn shell_runner_honours_cancellation() {
+        // 依赖 sh；Windows 引入 CI 时需改用跨平台程序名或加平台门控。
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            task_cancel.cancel();
+        });
+        let result = run_shell("sh", &["-c"], &json!({"command": "sleep 5"}), cancel, "").await;
         assert!(result.is_error);
         assert!(result.content.contains("cancelled"));
     }

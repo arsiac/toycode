@@ -504,6 +504,7 @@ mod tests {
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),
             display: tc_config::DisplayConfig::default(),
+            tools: tc_config::ToolsConfig::default(),
             providers: std::collections::BTreeMap::new(),
         };
         let env = tc_config::Env::default();

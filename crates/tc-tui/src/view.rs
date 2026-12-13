@@ -556,6 +556,16 @@ impl ViewState {
         self.scroll = ScrollState::Follow;
     }
 
+    /// 追加整段信息，作为单个条目渲染，行间不插入空行。
+    pub fn push_info_block(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        self.entries.push(Entry::Info(text));
+        self.scroll = ScrollState::Follow;
+    }
+
     /// 设置状态栏瞬时提示，覆盖旧的提示。
     pub fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
@@ -701,7 +711,10 @@ impl ViewState {
     /// 应用产品层发来的会话切换消息。
     pub fn apply_session_ui(&mut self, message: SessionUi) {
         match message {
-            SessionUi::Reset => self.reset_session(),
+            SessionUi::Reset { tool_summary } => {
+                self.reset_session();
+                self.push_info_block(&tool_summary);
+            }
             SessionUi::Loaded(messages) => {
                 self.reset_session();
                 self.push_history(messages);
@@ -1615,7 +1628,9 @@ mod tests {
     fn apply_session_ui_reset_keeps_welcome_only() {
         let mut view = ViewState::new("/work", true);
         view.push_user("old");
-        view.apply_session_ui(SessionUi::Reset);
+        view.apply_session_ui(SessionUi::Reset {
+            tool_summary: String::new(),
+        });
         assert_eq!(view.entries.len(), 1);
         assert!(matches!(&view.entries[0], Entry::Help(text) if text == WELCOME_TEXT));
     }

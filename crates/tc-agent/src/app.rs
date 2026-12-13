@@ -9,7 +9,7 @@ use crate::context;
 use crate::extensions::{PathGuardExtension, PlanModeExtension};
 use crate::instructions;
 use crate::session::{Session, SessionManager};
-use crate::tools::default_registry;
+use crate::tools::{configured_registry, default_definitions};
 use tc_ai::{Model, OpenAiProvider};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{AgentMessage, ContextTransform, ExtensionRegistry, wrap_tool_definition};
@@ -107,6 +107,52 @@ pub(crate) fn lineage_text(manager: &SessionManager, session: &Session) -> Strin
     };
     parts.push(format!("children: {} ({})", children.len(), list));
     parts.join("; ")
+}
+
+/// 生成欢迎区的工具清单摘要。
+pub(crate) fn tool_summary(extensions: &ExtensionRegistry) -> String {
+    let mut names: Vec<String> = extensions
+        .tools()
+        .specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    names.sort_unstable();
+    let builtin: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.starts_with("mcp__"))
+        .collect();
+    let mcp: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("mcp__"))
+        .collect();
+    let mut registered: Vec<String> = default_definitions()
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    registered.sort_unstable();
+    let disabled: Vec<&str> = registered
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !names.iter().any(|n| n.as_str() == *name))
+        .collect();
+
+    let mut lines = vec!["---".to_owned(), "[Tools]".to_owned()];
+    lines.push(format!("  enabled:  {}", builtin.join(", ")));
+    if !mcp.is_empty() {
+        lines.push(format!("  mcp:      {}", mcp.join(", ")));
+    }
+    lines.push(format!(
+        "  disabled: {}",
+        if disabled.is_empty() {
+            "none".to_owned()
+        } else {
+            disabled.join(", ")
+        }
+    ));
+    lines.join("\n")
 }
 
 /// 从会话历史中查找上一个压缩摘要。
@@ -248,8 +294,12 @@ pub(crate) async fn handle_command(
 }
 
 /// 装载默认工具、MCP 工具与扩展，按参数开启计划模式。
-async fn load_extensions(env: &Env, plan: bool) -> Result<Arc<ExtensionRegistry>, Box<dyn Error>> {
-    let mut registry = default_registry();
+async fn load_extensions(
+    env: &Env,
+    config: &tc_config::Config,
+    plan: bool,
+) -> Result<Arc<ExtensionRegistry>, Box<dyn Error>> {
+    let mut registry = configured_registry(std::env::consts::OS, &config.tools);
     let dirs = tc_config::config_dirs(Profile::current(), env);
     if let Some(dir) = dirs.first() {
         match tc_mcp::load_tools(dir).await {
@@ -313,7 +363,7 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
         "provider selected"
     );
     let (provider, model) = runtime_from_choice(choice)?;
-    let extensions = load_extensions(env, options.plan).await?;
+    let extensions = load_extensions(env, config, options.plan).await?;
 
     let continue_session = options.continue_session;
     match options.mode {
@@ -348,6 +398,55 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
 mod tests {
     use super::*;
     use crate::session::{LineageRecord, save_lineage};
+
+    struct NamedTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl tc_core::AgentTool for NamedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self) -> &str {
+            "fake tool"
+        }
+
+        fn parameters(&self) -> &serde_json::Value {
+            static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({"type": "object"}))
+        }
+
+        async fn execute(
+            &self,
+            _id: &str,
+            _arguments: serde_json::Value,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> tc_core::ToolResult {
+            tc_core::ToolResult::ok("done")
+        }
+    }
+
+    #[test]
+    fn tool_summary_lists_enabled_and_disabled() {
+        let registry = configured_registry("linux", &tc_config::ToolsConfig::default());
+        let extensions = ExtensionRegistry::with_tools(registry);
+        let summary = tool_summary(&extensions);
+        assert!(summary.contains("[Tools]"));
+        assert!(summary.contains("  enabled:  bash, edit, read, write"));
+        assert!(summary.contains("  disabled: powershell"));
+    }
+
+    #[test]
+    fn tool_summary_groups_mcp_and_disabled() {
+        let mut registry = configured_registry("windows", &tc_config::ToolsConfig::default());
+        registry.register(std::sync::Arc::new(NamedTool("mcp__demo__read")));
+        let extensions = ExtensionRegistry::with_tools(registry);
+        let summary = tool_summary(&extensions);
+        assert!(summary.contains("  enabled:  edit, powershell, read, write"));
+        assert!(summary.contains("  mcp:      mcp__demo__read"));
+        assert!(summary.contains("  disabled: bash"));
+        assert!(!summary.contains("disabled: none"));
+    }
 
     #[test]
     fn lineage_text_truncates_children_by_count() {
@@ -460,6 +559,7 @@ mod tests {
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),
             display: tc_config::DisplayConfig::default(),
+            tools: tc_config::ToolsConfig::default(),
             providers: std::collections::BTreeMap::new(),
         };
         let provider = OpenAiProvider::new("http://localhost", "k");

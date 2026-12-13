@@ -451,12 +451,14 @@ fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
                 }
             }
             Entry::Info(text) => {
-                push_plain(
-                    &mut block,
-                    &format!("  {text}"),
-                    Style::default().fg(Color::Cyan),
-                    width,
-                );
+                for part in text.lines() {
+                    push_plain(
+                        &mut block,
+                        &format!("  {part}"),
+                        Style::default().fg(Color::Cyan),
+                        width,
+                    );
+                }
             }
             Entry::Error(text) => push_plain(
                 &mut block,
@@ -507,7 +509,7 @@ fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
                 let header_style = Style::default().fg(fg).bg(bg);
                 let output_style = Style::default().fg(Color::White).bg(bg);
                 block.push(fill_line("", header_style, width));
-                if name == "bash" {
+                if name == "bash" || name == "powershell" {
                     let command = tool_title(name, arguments);
                     if !command.is_empty() {
                         push_filled(
@@ -533,11 +535,12 @@ fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
                     block.push(fill_line("", header_style, width));
                 }
                 let output_lines: Vec<&str> = output.lines().collect();
-                let limit = if name == "bash" { 5 } else { 10 };
+                let shell = name == "bash" || name == "powershell";
+                let limit = if shell { 5 } else { 10 };
                 let hidden = output_lines.len().saturating_sub(limit);
                 let shown: &[&str] = if *expanded {
                     &output_lines
-                } else if name == "bash" && hidden > 0 {
+                } else if shell && hidden > 0 {
                     &output_lines[hidden..]
                 } else {
                     &output_lines[..output_lines.len().min(limit)]
@@ -881,7 +884,7 @@ fn tool_title(name: &str, args: &Value) -> String {
             };
             format!("{name} {path}{range}")
         }
-        "bash" => {
+        "bash" | "powershell" => {
             let command = args.get("command").and_then(Value::as_str).unwrap_or("");
             let timeout = args
                 .get("timeout")
@@ -947,6 +950,23 @@ mod tests {
     use super::*;
     use crate::ModelUi;
     use crate::ResumeUi;
+
+    #[test]
+    fn info_block_renders_contiguous_lines() {
+        let mut view = ViewState::new("/work", true);
+        view.push_info_block("---\n[Tools]\n  enabled:  bash, edit");
+        let rendered = build_lines(&view, 80);
+        let texts: Vec<String> = rendered.iter().map(|line| line.to_string()).collect();
+        let tools = texts
+            .iter()
+            .position(|text| text.contains("[Tools]"))
+            .unwrap();
+        let enabled = texts
+            .iter()
+            .position(|text| text.contains("enabled:"))
+            .unwrap();
+        assert_eq!(enabled, tools + 1, "info block lines must be contiguous");
+    }
 
     #[test]
     fn editor_has_no_side_borders_or_title() {
@@ -1424,6 +1444,11 @@ mod tests {
             &serde_json::json!({"command": "cargo test", "timeout": 30}),
         );
         assert_eq!(bash, "$ cargo test (timeout 30s)");
+        let powershell = tool_title(
+            "powershell",
+            &serde_json::json!({"command": "Get-ChildItem"}),
+        );
+        assert_eq!(powershell, "$ Get-ChildItem");
     }
 
     #[test]
