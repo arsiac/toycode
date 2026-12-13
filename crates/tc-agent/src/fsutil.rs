@@ -139,8 +139,12 @@ mod tests {
 
     #[test]
     fn atomic_write_rejects_unwritable_parent() {
-        let path = Path::new("/proc/toycode-no-such-dir/file.txt");
-        assert!(atomic_write(path, "x").is_err());
+        #[cfg(unix)]
+        let path = PathBuf::from("/proc/toycode-no-such-dir/file.txt");
+        // Windows 目录名含保留字符 <，create_dir_all 必失败。
+        #[cfg(windows)]
+        let path = std::env::temp_dir().join(r"toycode-no<such-dir\file.txt");
+        assert!(atomic_write(&path, "x").is_err());
     }
 
     #[test]
