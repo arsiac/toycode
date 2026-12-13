@@ -102,11 +102,13 @@ pub enum SessionUi {
     Reset {
         /// 欢迎区展示的工具摘要文本。
         tool_summary: String,
-        /// 欢迎区追加的配置引导，无 provider 时提供。
+        /// 欢迎区追加的配置诊断与引导。
         setup_notice: Option<String>,
     },
     /// 用给定历史整体替换 transcript。
     Loaded(Vec<AgentMessage>),
+    /// 追加配置诊断，不打断当前 transcript。
+    Warning(String),
 }
 
 /// 用户从 TUI 提交的输入，交给产品层处理。

@@ -35,6 +35,22 @@ pub(crate) struct TuiRun<'a> {
     pub(crate) extensions: Arc<ExtensionRegistry>,
     pub(crate) continue_session: bool,
     pub(crate) initial_prompt: Option<String>,
+    /// 启动期配置诊断，进入欢迎区展示。
+    pub(crate) setup_notice: Option<String>,
+}
+
+/// 为 provider 错误追加认证排查提示。
+fn format_runtime_error(error: &dyn Error) -> String {
+    let text = error.to_string();
+    let unauthorized = error
+        .source()
+        .and_then(|source| source.downcast_ref::<tc_ai::Error>())
+        .is_some_and(|error| error.is_unauthorized());
+    if unauthorized {
+        format!("{text} (check API key and base_url)")
+    } else {
+        text
+    }
 }
 
 /// 启动 TUI 并驱动 agent 轮次循环。
@@ -48,6 +64,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         extensions,
         continue_session,
         initial_prompt,
+        setup_notice,
     } = run;
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<UiInput>();
@@ -99,10 +116,13 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         if !history.is_empty() {
             let _ = session_ui_tx.send(SessionUi::Loaded(history));
         }
+        if let Some(notice) = &setup_notice {
+            let _ = session_ui_tx.send(SessionUi::Warning(notice.clone()));
+        }
     } else {
         let _ = session_ui_tx.send(SessionUi::Reset {
             tool_summary: summary.clone(),
-            setup_notice: None,
+            setup_notice: setup_notice.clone(),
         });
     }
     let _ = info_tx.send(FooterInfo {
@@ -499,7 +519,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
             Err(error) => {
                 paused = true;
                 error!(error = %error, "agent run failed");
-                let _ = notice_tx.send(format!("{error}"));
+                let _ = notice_tx.send(format_runtime_error(&error));
                 if let Err(error) = manager.save(&session) {
                     error!(error = %error, "failed to save session after error");
                 }
@@ -540,11 +560,43 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// 无 provider 时只启动 TUI 展示配置引导，等待用户退出。
-pub(crate) async fn run_tui_setup(
+/// notice-only TUI 的三组提示文案。
+pub(crate) struct NoticeHints {
+    /// `/model` 类命令的提示。
+    pub(crate) model: String,
+    /// 其他命令的提示。
+    pub(crate) command: String,
+    /// 普通输入的提示。
+    pub(crate) prompt: String,
+}
+
+impl NoticeHints {
+    /// 无 provider 场景的原文案。
+    pub(crate) fn for_no_provider() -> Self {
+        Self {
+            model: "No provider configured".to_owned(),
+            command: "Configure a provider first".to_owned(),
+            prompt: "No provider configured. Configure one to send messages.".to_owned(),
+        }
+    }
+
+    /// 有 provider 但无模型场景的文案。
+    pub(crate) fn for_no_models() -> Self {
+        Self {
+            model: "No models available; check configuration".to_owned(),
+            command: "No models available; check configuration".to_owned(),
+            prompt: "No models available. Check configuration to send messages.".to_owned(),
+        }
+    }
+}
+
+/// 启动只展示提示的 TUI，等待用户退出。
+pub(crate) async fn run_tui_notice(
     env: &Env,
     config: &Config,
     extensions: Arc<ExtensionRegistry>,
+    notice: String,
+    hints: NoticeHints,
 ) -> Result<(), Box<dyn Error>> {
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<UiInput>();
@@ -563,7 +615,7 @@ pub(crate) async fn run_tui_setup(
     let _ = status_tx.send(extensions.active_tool_names());
     let _ = session_ui_tx.send(SessionUi::Reset {
         tool_summary: tool_summary(&extensions),
-        setup_notice: Some(provider_setup_notice(env)),
+        setup_notice: Some(notice),
     });
     let home = env.vars.get("HOME").or_else(|| env.vars.get("USERPROFILE"));
     let cwd_path = env.cwd.as_deref();
@@ -610,15 +662,14 @@ pub(crate) async fn run_tui_setup(
                     break;
                 }
                 let hint = if command.starts_with("model") {
-                    "No provider configured"
+                    hints.model.clone()
                 } else {
-                    "Configure a provider first"
+                    hints.command.clone()
                 };
-                let _ = hint_tx.send(hint.to_owned());
+                let _ = hint_tx.send(hint);
             }
             Some(UiInput::Prompt(_)) => {
-                let _ = hint_tx
-                    .send("No provider configured. Configure one to send messages.".to_owned());
+                let _ = hint_tx.send(hints.prompt.clone());
             }
             None => break,
         }
@@ -626,6 +677,22 @@ pub(crate) async fn run_tui_setup(
     drop(events_tx);
     tui.await??;
     Ok(())
+}
+
+/// 无 provider 时只启动 TUI 展示配置引导，等待用户退出。
+pub(crate) async fn run_tui_setup(
+    env: &Env,
+    config: &Config,
+    extensions: Arc<ExtensionRegistry>,
+) -> Result<(), Box<dyn Error>> {
+    run_tui_notice(
+        env,
+        config,
+        extensions,
+        provider_setup_notice(env),
+        NoticeHints::for_no_provider(),
+    )
+    .await
 }
 
 /// TUI 命令处理结果。
@@ -843,6 +910,30 @@ fn handle_tui_command(
 mod tests {
     use super::*;
     use tc_ai::{ContentDelta, EventStream, LlmMessage, RequestOptions, StreamEvent, ToolSpec};
+
+    #[test]
+    fn format_runtime_error_adds_guidance_for_agent_unauthorized() {
+        let error = tc_core::AgentError::Provider(tc_ai::Error::Api {
+            status: 401,
+            body: "unauthorized".to_owned(),
+        });
+        assert!(format_runtime_error(&error).contains("check API key"));
+    }
+
+    #[test]
+    fn format_runtime_error_leaves_other_errors_unchanged() {
+        let error = tc_core::AgentError::Provider(tc_ai::Error::Api {
+            status: 500,
+            body: "boom".to_owned(),
+        });
+        assert_eq!(format_runtime_error(&error), error.to_string());
+
+        let plain = tc_ai::Error::Api {
+            status: 401,
+            body: "unauthorized".to_owned(),
+        };
+        assert_eq!(format_runtime_error(&plain), plain.to_string());
+    }
 
     #[derive(Clone)]
     struct GatedProvider {

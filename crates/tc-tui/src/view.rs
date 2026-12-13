@@ -291,6 +291,8 @@ pub enum Entry {
     Assistant(String),
     /// 一般信息，如模型列表。
     Info(String),
+    /// 配置诊断与警告。
+    Warning(String),
     /// 错误提示。
     Error(String),
     /// 启动帮助。
@@ -566,6 +568,16 @@ impl ViewState {
         self.scroll = ScrollState::Follow;
     }
 
+    /// 追加整段警告，作为单个条目以警告色渲染。
+    pub fn push_warning_block(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        self.entries.push(Entry::Warning(text));
+        self.scroll = ScrollState::Follow;
+    }
+
     /// 设置状态栏瞬时提示，覆盖旧的提示。
     pub fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
@@ -722,12 +734,15 @@ impl ViewState {
                 self.reset_session();
                 self.push_info_block(&tool_summary);
                 if let Some(notice) = setup_notice {
-                    self.push_info_block(&notice);
+                    self.push_warning_block(&notice);
                 }
             }
             SessionUi::Loaded(messages) => {
                 self.reset_session();
                 self.push_history(messages);
+            }
+            SessionUi::Warning(notice) => {
+                self.push_warning_block(&notice);
             }
         }
     }
@@ -1655,7 +1670,37 @@ mod tests {
         });
         assert_eq!(view.entries.len(), 3);
         assert!(matches!(&view.entries[0], Entry::Help(text) if text == WELCOME_TEXT));
-        assert!(matches!(&view.entries[2], Entry::Info(text) if text.contains("[Providers]")));
+        assert!(matches!(&view.entries[2], Entry::Warning(text) if text.contains("[Providers]")));
+    }
+
+    #[test]
+    fn apply_session_ui_reset_keeps_full_diagnostic_in_history() {
+        let mut view = ViewState::new("/work", true);
+        let notice = "---\n[Providers]\n  Provider xunfei unavailable".to_owned();
+        view.apply_session_ui(SessionUi::Reset {
+            tool_summary: String::new(),
+            setup_notice: Some(notice.clone()),
+        });
+        assert!(view.entries.iter().any(|entry| matches!(
+            entry,
+            Entry::Warning(text) if text == &notice
+        )));
+    }
+
+    #[test]
+    fn apply_session_ui_warning_keeps_history() {
+        let mut view = ViewState::new("/work", true);
+        view.push_history(vec![AgentMessage::user("seed")]);
+        view.apply_session_ui(SessionUi::Warning("Provider first unavailable".to_owned()));
+        assert!(matches!(
+            view.entries.last(),
+            Some(Entry::Warning(text)) if text.contains("Provider first unavailable")
+        ));
+        assert!(
+            view.entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::User(text) if text == "seed"))
+        );
     }
 
     #[test]

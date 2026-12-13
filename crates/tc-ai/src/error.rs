@@ -43,5 +43,43 @@ pub enum Error {
     Cancelled,
 }
 
+impl Error {
+    /// 是否为认证失败。
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Api { status: 401, .. })
+    }
+}
+
 /// 模型层结果别名。
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_unauthorized_only_for_401() {
+        assert!(
+            Error::Api {
+                status: 401,
+                body: String::new()
+            }
+            .is_unauthorized()
+        );
+        assert!(
+            !Error::Api {
+                status: 403,
+                body: String::new()
+            }
+            .is_unauthorized()
+        );
+        assert!(
+            !Error::Api {
+                status: 500,
+                body: String::new()
+            }
+            .is_unauthorized()
+        );
+        assert!(!Error::Stream("network error".to_owned()).is_unauthorized());
+    }
+}

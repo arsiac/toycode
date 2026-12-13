@@ -165,15 +165,22 @@ fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
         height: rect.height.saturating_sub(2),
     };
     let width = inner.width as usize;
+    // 状态文案按显示宽度折行，避免超长原因被 Paragraph 截断。
+    let status_lines: Vec<String> = if selector.status.is_empty() {
+        Vec::new()
+    } else {
+        wrap_text(&format!("  {}", selector.status), width)
+    };
+    // 有状态文案时在它与候选列表之间留一行空白。
+    let status_margin = usize::from(!status_lines.is_empty());
     // 把帮助行固定在弹窗最后一行，内容区独立占用剩余高度。
     let dock = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     let content = dock[0];
-    // 内容区预留搜索、留白、空行、计数、状态五行，每个候选项占两行。
-    let visible = selector
-        .filtered
-        .len()
-        .min(MAX_MODEL_VISIBLE)
-        .min((content.height as usize).saturating_sub(5) / 2);
+    // 内容区预留搜索、留白、间距、空行、计数与状态行，每个候选项占两行。
+    let visible =
+        selector.filtered.len().min(MAX_MODEL_VISIBLE).min(
+            (content.height as usize).saturating_sub(4 + status_lines.len() + status_margin) / 2,
+        );
     if visible > 0 {
         if selector.selected < selector.offset {
             selector.offset = selector.selected;
@@ -185,6 +192,16 @@ fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
 
     let muted = Style::default().fg(Color::Gray);
     let mut lines = Vec::new();
+    // 状态行完整折行置于列表首行，truncate 只裁末尾候选。
+    for segment in status_lines {
+        lines.push(Line::from(Span::styled(
+            segment,
+            Style::default().fg(Color::Rgb(255, 165, 0)),
+        )));
+    }
+    if status_margin > 0 {
+        lines.push(Line::from(""));
+    }
     for index in selector.offset..selector.offset + visible {
         let choice = &selector.choices[selector.filtered[index]];
         let selected = index == selector.selected;
@@ -217,12 +234,6 @@ fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
     }
     if selector.filtered.is_empty() {
         lines.push(Line::from(Span::styled("  No matching models", muted)));
-    }
-    if !selector.status.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!("  {}", selector.status),
-            muted,
-        )));
     }
     lines.push(Line::from(Span::styled(
         format!("  ({}/{})", selector.selected + 1, selector.filtered.len()),
@@ -458,6 +469,12 @@ fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
                         Style::default().fg(Color::Cyan),
                         width,
                     );
+                }
+            }
+            Entry::Warning(text) => {
+                let style = Style::default().fg(Color::Rgb(255, 165, 0));
+                for part in text.lines() {
+                    push_plain(&mut block, &format!("  {part}"), style, width);
                 }
             }
             Entry::Error(text) => push_plain(
@@ -698,8 +715,9 @@ fn build_footer(view: &ViewState, width: u16) -> Vec<Line<'static>> {
     let left = truncate_display_width(&stats, width);
     let right = truncate_display_width(&model, width.saturating_sub(display_width(&left)));
     let padding = width.saturating_sub(display_width(&left) + display_width(&right));
+    let cwd_line = Line::from(Span::styled(cwd, Style::default().fg(Color::DarkGray)));
     vec![
-        Line::from(Span::styled(cwd, Style::default().fg(Color::DarkGray))),
+        cwd_line,
         Line::from(Span::styled(
             format!("{left}{}{right}", " ".repeat(padding)),
             Style::default().fg(Color::DarkGray),
@@ -972,6 +990,23 @@ mod tests {
             .position(|text| text.contains("enabled:"))
             .unwrap();
         assert_eq!(enabled, tools + 1, "info block lines must be contiguous");
+    }
+
+    #[test]
+    fn warning_block_uses_orange_style() {
+        let mut view = ViewState::new("/work", true);
+        view.push_warning_block("---\n[Providers]\n  No models available.");
+        let rendered = build_lines(&view, 80);
+        let warning = rendered
+            .iter()
+            .find(|line| line.to_string().contains("[Providers]"))
+            .expect("warning line rendered");
+        let color = warning
+            .spans
+            .first()
+            .and_then(|span| span.style.fg)
+            .expect("warning line has foreground color");
+        assert_eq!(color, Color::Rgb(255, 165, 0));
     }
 
     #[test]
@@ -1771,5 +1806,60 @@ mod tests {
             help_row.is_some_and(|help| bottom_border.is_some_and(|bottom| help + 1 == bottom)),
             "shortcut hint should sit on the line above the popup bottom border"
         );
+    }
+
+    #[test]
+    fn model_selector_status_wraps_fully_in_orange() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let status = "Could not refresh xunfei (env file /home/emii/Sources/toycode/.dev/config/xunfei2.env is missing or unreadable (expected variable XUNFEI_API_KEY)); showing cached models.";
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        let mut view = ViewState::new("/work", true);
+        let choices = (0..40)
+            .map(|index| crate::ModelChoiceInfo {
+                provider: "local".to_owned(),
+                provider_name: "Local".to_owned(),
+                id: format!("model-{index:02}"),
+                default: false,
+                current: index == 0,
+            })
+            .collect();
+        view.apply_model_ui(ModelUi::Open {
+            choices,
+            search: String::new(),
+            status: status.to_owned(),
+        });
+        terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered: String = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| buffer[(x, y)].symbol().to_owned()))
+            .collect();
+        assert!(
+            rendered.contains("Could not refresh xunfei"),
+            "status start should be visible"
+        );
+        assert!(
+            rendered.contains("cached models."),
+            "status end should be visible"
+        );
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect()
+            })
+            .collect();
+        let status_end = rows
+            .iter()
+            .position(|row| row.contains("cached models."))
+            .expect("status end row");
+        let separator = rows[status_end + 1].trim().trim_matches('│').trim();
+        assert!(
+            separator.is_empty(),
+            "status and candidates should be separated by a blank row"
+        );
+        let orange = (0..buffer.area.height)
+            .any(|y| (0..buffer.area.width).any(|x| buffer[(x, y)].fg == Color::Rgb(255, 165, 0)));
+        assert!(orange, "status lines should use orange");
     }
 }

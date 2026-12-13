@@ -48,13 +48,30 @@ fn discovered_choice(
     }
 }
 
+/// 模型目录刷新结果。
+pub(crate) struct CatalogReport {
+    /// 供日志与选择器展示的状态文案。
+    pub(crate) status: String,
+    /// 每个刷新失败的 provider 及其原因。
+    pub(crate) failures: Vec<(String, String)>,
+}
+
+/// 把模型发现错误转成可操作的失败原因。
+fn discovery_failure_reason(error: &tc_ai::Error) -> String {
+    if error.is_unauthorized() {
+        "API returned 401: check API key and base_url".to_owned()
+    } else {
+        error.to_string()
+    }
+}
+
 /// 按需刷新模型目录：只补尚无候选的 provider，失败保留缓存并返回状态文案。
 pub(crate) async fn refresh_catalog(
     config: &Config,
     env: &Env,
     choices: &mut Vec<tc_config::ModelChoice>,
     only: Option<&str>,
-) -> String {
+) -> CatalogReport {
     let targets: Vec<_> = config
         .providers
         .iter()
@@ -62,13 +79,26 @@ pub(crate) async fn refresh_catalog(
         .filter(|(id, _)| !choices.iter().any(|choice| choice.provider == id.as_str()))
         .collect();
     if targets.is_empty() {
-        return "Model catalogs refreshed.".to_owned();
+        return CatalogReport {
+            status: "Model catalogs refreshed.".to_owned(),
+            failures: Vec::new(),
+        };
     }
     let found = futures::future::join_all(targets.into_iter().map(|(id, entry)| async move {
-        let api_key = config
-            .resolve(Some(id), env)
-            .ok()
-            .map(|resolved| resolved.api_key);
+        let resolved = config.resolve(Some(id), env);
+        let api_key = resolved.as_ref().ok().map(|value| value.api_key.clone());
+        let reason = match resolved {
+            Ok(_) => None,
+            Err(error) => {
+                let issue = tc_config::diagnose_api_key(entry, env);
+                warn!(provider = %id, error = %error, "provider key resolution failed");
+                Some(
+                    issue
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| error.to_string()),
+                )
+            }
+        };
         let models = match api_key.clone() {
             Some(key) => {
                 let provider = OpenAiProvider::with_timeout(
@@ -78,15 +108,15 @@ pub(crate) async fn refresh_catalog(
                 );
                 match provider.fetch_models().await {
                     Ok(models) => Ok(models),
-                    Err(error) => Err(format!("{error}")),
+                    Err(error) => Err(discovery_failure_reason(&error)),
                 }
             }
-            None => Err("missing API key".to_owned()),
+            None => Err(reason.expect("resolution failure always has a reason")),
         };
         (id.clone(), entry.clone(), api_key, models)
     }))
     .await;
-    let mut failed = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
     for (id, entry, api_key, models) in found {
         match models {
             Ok(models) => {
@@ -100,19 +130,27 @@ pub(crate) async fn refresh_catalog(
                     ));
                 }
             }
-            Err(error) => {
-                warn!(provider = %id, error = %error, "model catalog refresh failed");
-                failed.push(id);
+            Err(reason) => {
+                warn!(provider = %id, error = %reason, "model catalog refresh failed");
+                failed.push((id, reason));
             }
         }
     }
-    if failed.is_empty() {
+    let status = if failed.is_empty() {
         "Model catalogs refreshed.".to_owned()
     } else {
+        let parts: Vec<_> = failed
+            .iter()
+            .map(|(id, reason)| format!("{id} ({reason})"))
+            .collect();
         format!(
             "Could not refresh {}; showing cached models.",
-            failed.join(", ")
+            parts.join(", ")
         )
+    };
+    CatalogReport {
+        status,
+        failures: failed,
     }
 }
 
@@ -275,19 +313,17 @@ pub(crate) async fn apply_model_command(
     } else {
         tc_config::find_model_choice(choices, arg).ok().cloned()
     };
-    let status = if arg.is_empty() || cached.is_none() {
+    let report = if arg.is_empty() || cached.is_none() {
         Some(refresh_catalog(config, env, choices, None).await)
     } else {
         None
     };
+    let status = report
+        .as_ref()
+        .map(|value| value.status.clone())
+        .unwrap_or_default();
     if arg.is_empty() {
-        open_model_selector(
-            choices,
-            model,
-            "",
-            status.as_deref().unwrap_or(""),
-            model_ui_tx,
-        );
+        open_model_selector(choices, model, "", &status, model_ui_tx);
         return None;
     }
     let choice = cached.or_else(|| tc_config::find_model_choice(choices, arg).ok().cloned());
@@ -315,13 +351,7 @@ pub(crate) async fn apply_model_command(
             }
         },
         None => {
-            open_model_selector(
-                choices,
-                model,
-                arg,
-                status.as_deref().unwrap_or(""),
-                model_ui_tx,
-            );
+            open_model_selector(choices, model, arg, &status, model_ui_tx);
             None
         }
     }
@@ -369,7 +399,78 @@ pub(crate) fn select_model_runtime(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    fn config_with_provider(base_url: String, env_file: Option<PathBuf>) -> Config {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "p".to_owned(),
+            ProviderEntry {
+                id: "p".to_owned(),
+                name: "P".to_owned(),
+                kind: "openai".to_owned(),
+                base_url,
+                default_model: None,
+                models: Vec::new(),
+                api_key_env: "TOYCODE_TEST_KEY".to_owned(),
+                env_file,
+                timeout: 30,
+            },
+        );
+        Config {
+            defaults: DefaultConfig::default(),
+            logging: tc_config::LoggingConfig::default(),
+            session: tc_config::SessionConfig::default(),
+            display: tc_config::DisplayConfig::default(),
+            tools: tc_config::ToolsConfig::default(),
+            providers,
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_catalog_reports_missing_key_reason() {
+        let config = config_with_provider("http://127.0.0.1:1/v1".to_owned(), None);
+        let mut choices = Vec::new();
+        let report = refresh_catalog(&config, &Env::default(), &mut choices, Some("p")).await;
+        assert!(report.status.contains("TOYCODE_TEST_KEY"));
+        assert!(report.failures.iter().any(|(id, _)| id == "p"));
+    }
+
+    #[tokio::test]
+    async fn refresh_catalog_reports_unauthorized_reason() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"unauthorized\"}";
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let env = Env {
+            vars: [("TOYCODE_TEST_KEY".to_owned(), "key".to_owned())]
+                .into_iter()
+                .collect(),
+            ..Env::default()
+        };
+        let config = config_with_provider(format!("http://{address}/v1"), None);
+        let mut choices = Vec::new();
+        let report = refresh_catalog(&config, &env, &mut choices, Some("p")).await;
+        assert!(report.status.contains("401"), "status: {}", report.status);
+        assert!(
+            report.status.contains("check API key"),
+            "status: {}",
+            report.status
+        );
+        assert!(report.failures.iter().any(|(id, _)| id == "p"));
+    }
 
     fn test_choice(provider: &str, model: &str, api_key: Option<&str>) -> tc_config::ModelChoice {
         tc_config::ModelChoice {

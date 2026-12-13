@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::model::{format_model_list, refresh_catalog, runtime_from_choice, select_choice};
 use crate::run_once::run_once;
-use crate::run_tui::{TuiRun, run_tui_mode, run_tui_setup};
+use crate::run_tui::{NoticeHints, TuiRun, run_tui_mode, run_tui_notice, run_tui_setup};
 use crate::{RunMode, RunOptions};
 
 /// 把工作目录缩写为 `~` 前缀形式。
@@ -215,7 +215,7 @@ pub(crate) async fn handle_command(
                 tc_config::find_model_choice(choices, arg).ok().cloned()
             };
             let status = if arg.is_empty() || cached.is_none() {
-                Some(refresh_catalog(config, env, choices, None).await)
+                Some(refresh_catalog(config, env, choices, None).await.status)
             } else {
                 None
             };
@@ -347,6 +347,65 @@ fn setup_error(env: &Env) -> Box<dyn Error> {
     .into()
 }
 
+/// 判断目录中是否有指定 provider 的候选模型。
+fn has_candidates(choices: &[tc_config::ModelChoice], provider: &str) -> bool {
+    choices.iter().any(|choice| choice.provider == provider)
+}
+
+/// 按优先级找到第一个有候选模型的 provider。
+fn first_available_provider<'a>(
+    choices: &[tc_config::ModelChoice],
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    candidates
+        .into_iter()
+        .find(|id| has_candidates(choices, id))
+}
+
+/// 生成自动降级时的欢迎区提示。
+fn fallback_notice(from: &str, reason: &str, to: &str) -> String {
+    format!("Provider {from} unavailable: {reason}. Using {to} instead.")
+}
+
+/// 把刷新失败汇总成欢迎区诊断。
+fn provider_diagnostics(failures: &[(String, String)]) -> Option<String> {
+    if failures.is_empty() {
+        return None;
+    }
+    Some(
+        failures
+            .iter()
+            .map(|(id, reason)| format!("Provider {id} unavailable: {reason}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// 把降级说明与其他 provider 的失败合并为单条诊断。
+fn merge_fallback_notice(base: String, failures: &[(String, String)], selected: &str) -> String {
+    let others: Vec<(String, String)> = failures
+        .iter()
+        .filter(|(id, _)| id != selected)
+        .cloned()
+        .collect();
+    match provider_diagnostics(&others) {
+        Some(diagnostics) => format!("{base}\n{diagnostics}"),
+        None => base,
+    }
+}
+
+/// 生成无模型时欢迎区的配置诊断。
+fn provider_issue_notice(status: &str) -> String {
+    format!(
+        "---\n[Providers]\n  No models available.\n  {status}\n  Check api_key_env / env_file and base_url, then restart or use /model."
+    )
+}
+
+/// 非交互模式无可用模型时的错误。
+fn no_models_error(status: &str) -> Box<dyn Error> {
+    format!("No models available. {status}").into()
+}
+
 /// 按选择结果从目录选出启动模型，记忆来源失效时回退。
 fn choose_start_model<'a>(
     choices: &'a [tc_config::ModelChoice],
@@ -385,9 +444,63 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
     if !config.providers.contains_key(&provider_id) {
         return Err(tc_config::ConfigError::ProviderNotFound(provider_id).into());
     }
-    let status = refresh_catalog(config, env, &mut choices, Some(&provider_id)).await;
-    debug!(status = %status, provider = %provider_id, "model catalog snapshot ready");
-    let choice = choose_start_model(&choices, &selection)?;
+    let report = refresh_catalog(config, env, &mut choices, None).await;
+    info!(status = %report.status, provider = %provider_id, "model catalog snapshot ready");
+    let (choice, notice) = if has_candidates(&choices, &provider_id) {
+        (
+            choose_start_model(&choices, &selection)?,
+            provider_diagnostics(&report.failures),
+        )
+    } else {
+        let mut preferred = vec![provider_id.as_str()];
+        preferred.extend(config.providers.keys().map(String::as_str));
+        let fallback = first_available_provider(&choices, preferred)
+            .filter(|id| *id != provider_id.as_str())
+            .map(str::to_owned);
+        match fallback {
+            Some(fallback_id) => {
+                let reason = report
+                    .failures
+                    .iter()
+                    .find(|(id, _)| id == &provider_id)
+                    .map(|(_, reason)| reason.as_str())
+                    .unwrap_or("no models available");
+                let base_notice = fallback_notice(&provider_id, reason, &fallback_id);
+                let notice = merge_fallback_notice(base_notice, &report.failures, &provider_id);
+                warn!(
+                    from = %provider_id,
+                    to = %fallback_id,
+                    %reason,
+                    "provider unavailable, using fallback"
+                );
+                let choice = choose_start_model(
+                    &choices,
+                    &tc_config::ResolvedSelection {
+                        provider: fallback_id,
+                        model: None,
+                        model_from_memory: false,
+                    },
+                )?;
+                (choice, Some(notice))
+            }
+            None => {
+                let extensions = load_extensions(env, config, options.plan).await?;
+                return match options.mode {
+                    RunMode::Tui => {
+                        run_tui_notice(
+                            env,
+                            config,
+                            extensions,
+                            provider_issue_notice(&report.status),
+                            NoticeHints::for_no_models(),
+                        )
+                        .await
+                    }
+                    RunMode::Text | RunMode::Json => Err(no_models_error(&report.status)),
+                };
+            }
+        }
+    };
     if choice.kind != "openai" {
         warn!(kind = %choice.kind, "unsupported provider kind");
         return Err(format!("unsupported provider kind: {}", choice.kind).into());
@@ -416,10 +529,16 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                 extensions,
                 continue_session,
                 initial_prompt,
+                setup_notice: notice.clone(),
             })
             .await
         }
         RunMode::Text | RunMode::Json => {
+            if let Some(notice) = &notice {
+                for line in notice.lines() {
+                    eprintln!("[warning] {line}");
+                }
+            }
             run_once(
                 env,
                 config,
@@ -441,6 +560,82 @@ mod tests {
 
     use super::*;
     use crate::session::{LineageRecord, save_lineage};
+
+    #[test]
+    fn has_candidates_detects_provider() {
+        let choices = vec![test_choice("local", "first")];
+        assert!(has_candidates(&choices, "local"));
+        assert!(!has_candidates(&choices, "remote"));
+    }
+
+    #[test]
+    fn first_available_provider_prefers_available() {
+        let choices = vec![test_choice("second", "model-b")];
+        assert_eq!(
+            first_available_provider(&choices, ["second", "first"]),
+            Some("second")
+        );
+        assert_eq!(
+            first_available_provider(&choices, ["first", "second"]),
+            Some("second")
+        );
+        assert_eq!(first_available_provider(&choices, ["first", "third"]), None);
+    }
+
+    #[test]
+    fn fallback_notice_includes_from_reason_and_to() {
+        let notice = fallback_notice("first", "API returned 401", "second");
+        assert!(notice.contains("first"));
+        assert!(notice.contains("API returned 401"));
+        assert!(notice.contains("second"));
+    }
+
+    #[test]
+    fn provider_diagnostics_lists_all_failures() {
+        assert!(provider_diagnostics(&[]).is_none());
+        let failures = vec![
+            ("xunfei".to_owned(), "env file missing".to_owned()),
+            ("cloud".to_owned(), "API returned 401".to_owned()),
+        ];
+        let text = provider_diagnostics(&failures).expect("diagnostics for failures");
+        assert!(text.contains("Provider xunfei unavailable: env file missing"));
+        assert!(text.contains("Provider cloud unavailable: API returned 401"));
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn merge_fallback_notice_drops_selected_provider_failure() {
+        let failures = vec![
+            ("first".to_owned(), "API returned 401".to_owned()),
+            ("third".to_owned(), "env file missing".to_owned()),
+        ];
+        let base = fallback_notice("first", "API returned 401", "second");
+        let text = merge_fallback_notice(base, &failures, "first");
+        assert_eq!(text.matches("Provider first unavailable").count(), 1);
+        assert!(text.contains("Using second instead."));
+        assert!(text.contains("Provider third unavailable: env file missing"));
+    }
+
+    #[test]
+    fn provider_issue_notice_includes_status_and_guidance() {
+        let status = "Could not refresh agens-cn (API returned 401: check API key and base_url); showing cached models.";
+        let notice = provider_issue_notice(status);
+        assert!(notice.contains("[Providers]"));
+        assert!(notice.contains("No models available."));
+        assert!(notice.contains(status));
+        assert!(notice.contains("Check api_key_env / env_file and base_url"));
+    }
+
+    #[test]
+    fn no_models_error_includes_status() {
+        let error = no_models_error("environment variable KEY is not set");
+        assert!(error.to_string().contains("No models available."));
+        assert!(
+            error
+                .to_string()
+                .contains("environment variable KEY is not set")
+        );
+    }
 
     fn empty_config() -> Config {
         Config {
