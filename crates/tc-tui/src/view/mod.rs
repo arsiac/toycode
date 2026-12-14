@@ -8,7 +8,7 @@ use ratatui_textarea::{CursorMove, TextArea};
 use serde_json::Value;
 use tc_core::model::{ContentBlock, Usage};
 use tc_core::{AgentEvent, AgentMessage};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::{
     FooterInfo, ModelChoiceInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneFieldInfo,
@@ -144,6 +144,10 @@ pub struct ViewState {
     pub(crate) completion_open: bool,
     /// agent 是否正在运行，决定 Ctrl+C 是否用于中断。
     pub(crate) running: bool,
+    /// 当前轮次序号，由 TurnStart 事件写入。
+    pub(crate) turn_index: usize,
+    /// 本次运行起始时刻，None 表示未在运行。
+    pub(crate) run_started_at: Option<Instant>,
     /// 上次 Ctrl+C 的时刻，用于双击退出判定。
     pub(crate) last_ctrl_c: Option<Instant>,
     /// 上次 Ctrl+D 的时刻，用于双击退出判定。
@@ -197,6 +201,8 @@ impl ViewState {
             completion_offset: 0,
             completion_open: false,
             running: false,
+            turn_index: 0,
+            run_started_at: None,
             last_ctrl_c: None,
             last_ctrl_d: None,
             model_selector: None,
@@ -223,6 +229,23 @@ impl ViewState {
     /// 清除状态栏瞬时提示。
     pub fn clear_notice(&mut self) {
         self.notice = None;
+    }
+
+    /// 更新运行状态并维护计时起点。
+    pub fn set_running(&mut self, running: bool) {
+        if running && !self.running {
+            self.run_started_at = Some(Instant::now());
+            debug!("agent run started");
+        } else if !running {
+            // 先算耗时再清空起点，避免日志丢失本次运行时长。
+            let elapsed = self
+                .run_started_at
+                .map(|start| start.elapsed())
+                .unwrap_or_default();
+            debug!(elapsed_ms = elapsed.as_millis(), "agent run stopped");
+            self.run_started_at = None;
+        }
+        self.running = running;
     }
 
 }

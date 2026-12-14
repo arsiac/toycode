@@ -6,8 +6,15 @@ impl ViewState {
     /// 消费一个事件并更新状态。
     pub fn apply_event(&mut self, event: AgentEvent) {
         match event {
-            AgentEvent::AgentStart => self.status = "working".to_owned(),
-            AgentEvent::TurnStart { index } => self.status = format!("turn {index}"),
+            AgentEvent::AgentStart => {
+                self.status = "working".to_owned();
+                // 与 TurnStart 同属 events 通道且先发，重置不会覆盖新轮次。
+                self.turn_index = 0;
+            }
+            AgentEvent::TurnStart { index } => {
+                self.status = format!("turn {index}");
+                self.turn_index = index;
+            }
             AgentEvent::MessageStart { .. } => {}
             AgentEvent::MessageUpdate { text, thinking } => {
                 if thinking {

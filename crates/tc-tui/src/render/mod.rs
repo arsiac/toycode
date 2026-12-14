@@ -18,6 +18,7 @@ mod dialogs;
 mod footer;
 mod history;
 mod selection;
+mod status;
 mod text;
 mod tool;
 
@@ -27,6 +28,7 @@ mod tests;
 use dialogs::*;
 use footer::*;
 use history::*;
+use status::*;
 use text::*;
 use tool::*;
 
@@ -105,10 +107,17 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         draw_scrollbar(frame, history_area, visible, total_lines, offset);
     }
     let notice = view.notice_text().map(str::to_owned);
-    let status_text = notice.unwrap_or_else(|| view.status.clone());
+    // 运行中指示器嵌在 editor 顶边框，状态行只保留瞬时提示，避免轮次重复。
+    let status_text = if view.running {
+        notice.unwrap_or_default()
+    } else {
+        notice.unwrap_or_else(|| view.status.clone())
+    };
     frame.render_widget(Paragraph::new(status_text), status);
     frame.render_widget(
-        Block::default().borders(Borders::TOP | Borders::BOTTOM),
+        Block::default()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .title(running_title(view, editor.width)),
         editor,
     );
     let textarea_area = Rect {

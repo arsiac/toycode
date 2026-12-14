@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 use crate::ModelUi;
 use crate::ResumeUi;
@@ -933,5 +935,125 @@ fn tune_hint_renders_at_popup_bottom() {
         .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "╰"))
         .expect("popup bottom border");
     assert_eq!(hint_rows[0], bottom - 1, "hint must sit on last inner row");
+}
+
+#[test]
+fn running_title_shows_spinner_turn_and_elapsed() {
+    let mut view = ViewState::new("/work", true);
+    view.set_running(true);
+    view.turn_index = 3;
+    view.run_started_at = Some(Instant::now() - Duration::from_millis(12_300));
+    let text = running_title(&view, 40).to_string();
+    let frames = ["|", "/", "-", "\\"];
+    assert!(frames.iter().any(|frame| text.contains(frame)), "spinner: {text}");
+    assert!(text.contains("turn 3"), "turn index: {text}");
+    assert!(text.contains("12.3s"), "elapsed seconds: {text}");
+}
+
+#[test]
+fn running_title_has_padding_and_fills_border() {
+    let mut view = ViewState::new("/work", true);
+    view.set_running(true);
+    view.turn_index = 11;
+    view.run_started_at = Some(Instant::now() - Duration::from_millis(99_100));
+    let text = running_title(&view, 40).to_string();
+    assert!(text.starts_with("── "), "leading bars before indicator: {text}");
+    assert!(text.contains(" turn 11 99.1s ─"), "padding around content: {text}");
+    assert_eq!(display_width(&text), 40, "title must fill border width: {text}");
+}
+
+#[test]
+fn running_title_is_empty_when_idle() {
+    let mut view = ViewState::new("/work", true);
+    view.status = "idle".to_owned();
+    assert_eq!(
+        running_title(&view, 40).to_string(),
+        "",
+        "idle title must be empty"
+    );
+}
+
+#[test]
+fn running_title_spinner_cycles_all_frames() {
+    let mut view = ViewState::new("/work", true);
+    view.set_running(true);
+    let expected = ["|", "/", "-", "\\"];
+    for (index, frame) in expected.iter().enumerate() {
+        let elapsed = (index * 100 + 10) as u64;
+        view.run_started_at = Some(Instant::now() - Duration::from_millis(elapsed));
+        let line = running_title(&view, 40);
+        assert_eq!(
+            line.spans[1].content.as_ref(),
+            *frame,
+            "frame at {elapsed}ms"
+        );
+    }
+}
+
+#[test]
+fn draw_embeds_indicator_in_editor_top_border() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.set_running(true);
+    view.turn_index = 2;
+    view.status = "working".to_owned();
+    view.run_started_at = Some(Instant::now() - Duration::from_millis(1_200));
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row_text = |y: u16| -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    };
+    let border_row = (0..buffer.area.height)
+        .find(|&y| row_text(y).contains("turn 2"))
+        .expect("indicator on editor top border");
+    let border = row_text(border_row);
+    assert!(
+        border.chars().filter(|c| *c == '─').count() > 40,
+        "indicator must sit on the border line: {border}"
+    );
+    let frames = ["|", "/", "-", "\\"];
+    assert!(border.starts_with("── "), "leading bars on border: {border}");
+    let after_leading: String = border.chars().skip(3).collect();
+    assert!(
+        frames.iter().any(|frame| after_leading.starts_with(frame)),
+        "spinner should follow leading bars: {border}"
+    );
+    assert!(border.ends_with('─'), "trailing bars to border end: {border}");
+    let status_row = row_text(border_row.saturating_sub(1));
+    assert!(
+        !status_row.contains("turn"),
+        "status row must not repeat turn: {status_row}"
+    );
+}
+
+#[test]
+fn draw_idle_keeps_status_and_border_clean() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.status = "idle".to_owned();
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect();
+    let status_row = rows
+        .iter()
+        .position(|row| row.contains("idle"))
+        .expect("idle status row");
+    let border = rows.get(status_row + 1).expect("editor top border");
+    assert!(
+        border.chars().all(|c| c == '─'),
+        "idle border must be a plain horizontal line: {border}"
+    );
 }
 

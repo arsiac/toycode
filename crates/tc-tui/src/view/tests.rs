@@ -701,3 +701,27 @@ fn last_assistant_text_returns_most_recent() {
     view.entries.push(Entry::Assistant("second".to_owned()));
     assert_eq!(view.last_assistant_text(), Some("second"));
 }
+
+#[test]
+fn turn_start_writes_turn_index_and_agent_start_resets_it() {
+    let mut view = ViewState::new("/work", true);
+    view.turn_index = 7;
+    view.apply_event(AgentEvent::AgentStart);
+    assert_eq!(view.turn_index, 0, "agent start should reset turn index");
+    view.apply_event(AgentEvent::TurnStart { index: 3 });
+    assert_eq!(view.turn_index, 3, "turn start should write turn index");
+    assert_eq!(view.status, "turn 3");
+}
+
+#[test]
+fn set_running_manages_timer_start_and_stop() {
+    let mut view = ViewState::new("/work", true);
+    view.set_running(true);
+    assert!(view.running);
+    let started = view.run_started_at.expect("start instant set");
+    view.set_running(true);
+    assert_eq!(view.run_started_at, Some(started), "duplicate start must not reset timer");
+    view.set_running(false);
+    assert!(!view.running);
+    assert_eq!(view.run_started_at, None, "stop should clear start instant");
+}

@@ -99,7 +99,7 @@ pub async fn run_tui(mut mailbox: UiMailbox, env: TuiEnv) -> io::Result<()> {
             Some(info) = mailbox.footer_info.recv() => view.footer = info,
             Some(text) = mailbox.model_info.recv() => view.push_info(text),
             Some(message) = mailbox.model_ui.recv() => view.apply_model_ui(message),
-            Some(running) = mailbox.run_state.recv() => view.running = running,
+            Some(running) = mailbox.run_state.recv() => view.set_running(running),
             Some(text) = mailbox.hints.recv() => view.set_notice(text),
             Some(list) = mailbox.queued.recv() => view.set_queued(list),
             Some(event) = next_key(&mut keys) => match event {
