@@ -675,8 +675,14 @@ mod tests {
             ..Env::default()
         };
         let notice = provider_setup_notice(&env);
+        let expected = PathBuf::from("/work")
+            .join(".dev")
+            .join("config")
+            .join("config.toml")
+            .display()
+            .to_string();
         assert!(notice.contains("[Providers]"));
-        assert!(notice.contains("/work/.dev/config/config.toml"));
+        assert!(notice.contains(&expected), "notice: {notice}");
         assert!(notice.contains("base_url and api_key_env"));
     }
 
