@@ -1,0 +1,153 @@
+//! 差量渲染：按状态绘制 transcript 与底部 dock。
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use serde_json::Value;
+
+use crate::view::{
+    Entry, MAX_COMPLETION_VISIBLE, MAX_MODEL_VISIBLE, ScrollState, Selection, SelectionPoint,
+    ViewState,
+};
+
+mod dialogs;
+mod footer;
+mod history;
+mod selection;
+mod text;
+mod tool;
+
+#[cfg(test)]
+mod tests;
+
+use dialogs::*;
+use footer::*;
+use history::*;
+use text::*;
+use tool::*;
+
+pub(crate) use selection::{highlight_selection, selection_text, word_selection_at};
+
+/// 绘制一帧。
+pub fn draw(frame: &mut Frame, view: &mut ViewState) {
+    let completion_height = if view.completion_open {
+        view.suggestions
+            .len()
+            .saturating_sub(view.completion_offset)
+            .min(MAX_COMPLETION_VISIBLE) as u16
+    } else {
+        0
+    };
+    // 按显示宽度估算折行后的视觉行数，避免长行被裁切。
+    let editor_width = frame.area().width.saturating_sub(2).max(1) as usize;
+    let input_lines = view
+        .textarea
+        .lines()
+        .iter()
+        .map(|line| {
+            let width = display_width(line);
+            width.div_ceil(editor_width).max(1)
+        })
+        .sum::<usize>()
+        .min(8);
+    let chunks = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(input_lines as u16 + 2),
+        Constraint::Length(completion_height),
+        Constraint::Length(2),
+    ])
+    .split(frame.area());
+    let (transcript, status, editor, completion, footer) =
+        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+
+    // 恢复面板停靠在历史区域内：左侧显示选中会话预览，右侧是会话列表。
+    let (history_area, resume_area) = if view.resume_selector.is_some() {
+        let parts = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(transcript);
+        (parts[0], Some(parts[1]))
+    } else {
+        (transcript, None)
+    };
+
+    let text_width = history_area.width;
+    // 抽屉打开时 preview_entries 替代 transcript，但始终用同一套历史渲染，保留背景与颜色。
+    let mut lines = build_lines(view, text_width as usize);
+    if let Some(selection) = view.selection {
+        highlight_selection(&mut lines, selection);
+    }
+    let total_lines = lines.len();
+    let visible = history_area.height as usize;
+    let max_scroll = total_lines.saturating_sub(visible);
+    let offset = match view.scroll {
+        ScrollState::Follow => max_scroll,
+        ScrollState::Fixed(n) => n.min(max_scroll),
+    };
+    view.viewport = (history_area.width, history_area.height);
+    view.history_origin = (history_area.x, history_area.y);
+    view.history_max_scroll = max_scroll;
+    view.scroll_offset = offset;
+    if matches!(view.scroll, ScrollState::Fixed(_)) && offset >= max_scroll {
+        view.scroll = ScrollState::Follow;
+    }
+    let scroll = u16::try_from(offset).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        history_area,
+    );
+    if resume_area.is_none() && max_scroll > 0 {
+        draw_scrollbar(frame, history_area, visible, total_lines, offset);
+    }
+    let notice = view.notice_text().map(str::to_owned);
+    let status_text = notice.unwrap_or_else(|| view.status.clone());
+    frame.render_widget(Paragraph::new(status_text), status);
+    frame.render_widget(
+        Block::default().borders(Borders::TOP | Borders::BOTTOM),
+        editor,
+    );
+    let textarea_area = Rect {
+        x: editor.x.saturating_add(1),
+        y: editor.y.saturating_add(1),
+        width: editor.width.saturating_sub(2),
+        height: editor.height.saturating_sub(2).max(1),
+    };
+    frame.render_widget(&view.textarea, textarea_area);
+    if view.completion_open {
+        let items: Vec<Line<'static>> = view
+            .suggestions
+            .iter()
+            .skip(view.completion_offset)
+            .take(MAX_COMPLETION_VISIBLE)
+            .enumerate()
+            .map(|(offset_index, name)| {
+                let index = view.completion_offset + offset_index;
+                let selected = index == view.suggestion_index;
+                let prefix = if selected { "→ " } else { "  " };
+                let style = if selected {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                Line::from(Span::styled(format!("{prefix}{name}"), style))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(items), completion);
+    }
+    frame.render_widget(Paragraph::new(build_footer(view, footer.width)), footer);
+    if view.model_selector.is_some() {
+        draw_model_selector(frame, view);
+    }
+    if view.tune_selector.is_some() {
+        draw_tune_selector(frame, view);
+    }
+    if let Some(area) = resume_area {
+        draw_resume_list(frame, view, area);
+    }
+}
+
