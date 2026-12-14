@@ -15,6 +15,11 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# toycode configuration
 [default]
 # provider = "myapi"
 # model = "gpt-4o-mini"
+#
+## Works when metadata is unavailable.
+# context_window = 128000
+# reasoning = true
+# reasoning_effort = ""
 
 [logging]
 level = "info"
