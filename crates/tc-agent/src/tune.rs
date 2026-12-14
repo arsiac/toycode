@@ -261,45 +261,48 @@ pub(crate) fn apply_text_command(
     Ok(messages.join(" "))
 }
 
+/// 提交一次参数变更的借用视图，收口长参数。
+pub(crate) struct CommitCtx<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) env: &'a Env,
+    pub(crate) profile: Profile,
+    pub(crate) state: &'a TuneState,
+    pub(crate) overrides: &'a mut Vec<ModelOverride>,
+    pub(crate) choices: &'a mut [ModelChoice],
+    pub(crate) model: &'a mut Model,
+    pub(crate) tune_ui_tx: &'a mpsc::UnboundedSender<TuneUi>,
+    pub(crate) events_tx: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
 /// 提交一次参数变更后的全量刷新：重建、持久化、同步页脚与弹窗。
 // 从 base 重建保证 reset 能回落到继承值，不留旧覆盖。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn commit(
-    config: &Config,
-    env: &Env,
-    profile: Profile,
-    state: &TuneState,
-    overrides: &mut Vec<ModelOverride>,
-    choices: &mut [ModelChoice],
-    model: &mut Model,
-    tune_ui_tx: &mpsc::UnboundedSender<TuneUi>,
-    events_tx: &mpsc::UnboundedSender<AgentEvent>,
-) {
-    *overrides = effective_for_config(config, state);
-    apply_all_overrides(choices, overrides);
-    if let Some(choice) = choices
+pub(crate) fn commit(ctx: &mut CommitCtx<'_>) {
+    *ctx.overrides = effective_for_config(ctx.config, ctx.state);
+    apply_all_overrides(ctx.choices, ctx.overrides);
+    if let Some(choice) = ctx
+        .choices
         .iter()
-        .find(|item| item.provider == model.provider && item.model.id == model.id)
+        .find(|item| item.provider == ctx.model.provider && item.model.id == ctx.model.id)
     {
-        model.context_window = choice.model.context_window;
-        model.reasoning = choice.model.reasoning;
-        model.reasoning_effort = choice.model.reasoning_effort.clone();
+        ctx.model.context_window = choice.model.context_window;
+        ctx.model.reasoning = choice.model.reasoning;
+        ctx.model.reasoning_effort = choice.model.reasoning_effort.clone();
     }
-    state.save(profile, env);
+    ctx.state.save(ctx.profile, ctx.env);
     info!(
-        provider = %model.provider,
-        model = %model.id,
-        context_window = model.context_window,
-        reasoning = model.reasoning,
-        reasoning_effort = ?model.reasoning_effort,
+        provider = %ctx.model.provider,
+        model = %ctx.model.id,
+        context_window = ctx.model.context_window,
+        reasoning = ctx.model.reasoning,
+        reasoning_effort = ?ctx.model.reasoning_effort,
         "tune applied"
     );
-    let _ = events_tx.send(AgentEvent::ModelSwitched {
-        model: format!("{}/{}", model.provider, model.id),
+    let _ = ctx.events_tx.send(AgentEvent::ModelSwitched {
+        model: format!("{}/{}", ctx.model.provider, ctx.model.id),
     });
-    let _ = tune_ui_tx.send(TuneUi::Update {
-        model: format!("{}/{}", model.provider, model.id),
-        fields: field_infos(model, &config.overrides, state.overrides()),
+    let _ = ctx.tune_ui_tx.send(TuneUi::Update {
+        model: format!("{}/{}", ctx.model.provider, ctx.model.id),
+        fields: field_infos(ctx.model, &ctx.config.overrides, ctx.state.overrides()),
     });
 }
 

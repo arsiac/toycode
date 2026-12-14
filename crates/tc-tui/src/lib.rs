@@ -1,5 +1,9 @@
 //! 终端 UI：差量渲染，只消费 tc-core 的事件流。
 
+use std::path::PathBuf;
+
+use tokio::sync::mpsc;
+
 pub mod app;
 pub mod clipboard;
 pub mod editor;
@@ -12,7 +16,55 @@ pub use app::run_tui;
 pub use print::{print_json_events, print_text_events};
 pub use tc_core as core;
 
+use tc_core::AgentEvent;
 use tc_core::AgentMessage;
+
+/// TUI 静态配置：事件循环启动后不再变化。
+#[derive(Debug, Clone)]
+pub struct TuiEnv {
+    /// 工作目录展示名（已做 home 缩略）。
+    pub cwd: String,
+    /// 编辑器中转文件目录。
+    pub cache_dir: PathBuf,
+    /// 是否渲染思考块。
+    pub show_thinking: bool,
+}
+
+/// 产品层 ↔ TUI 的全部通信端点，由一次 `ui_channels()` 成对构造。
+///
+/// 除 `input`（TUI → 产品层的输出）外均为 receiver：14 receiver + 1 sender。
+pub struct UiMailbox {
+    /// Agent 事件流。
+    pub events: mpsc::UnboundedReceiver<AgentEvent>,
+    /// 活跃工具清单。
+    pub status: mpsc::UnboundedReceiver<Option<Vec<String>>>,
+    /// 错误提示。
+    pub notices: mpsc::UnboundedReceiver<String>,
+    /// 用户消息。
+    pub user_messages: mpsc::UnboundedReceiver<String>,
+    /// 页脚统计信息。
+    pub footer_info: mpsc::UnboundedReceiver<FooterInfo>,
+    /// 会话信息区文案。
+    pub model_info: mpsc::UnboundedReceiver<String>,
+    /// 模型选择器消息。
+    pub model_ui: mpsc::UnboundedReceiver<ModelUi>,
+    /// 会话切换消息。
+    pub session_ui: mpsc::UnboundedReceiver<SessionUi>,
+    /// 会话恢复面板消息。
+    pub resume_ui: mpsc::UnboundedReceiver<ResumeUi>,
+    /// 参数弹窗消息。
+    pub tune_ui: mpsc::UnboundedReceiver<TuneUi>,
+    /// 编辑器消息。
+    pub editor_ui: mpsc::UnboundedReceiver<EditorUi>,
+    /// Agent 运行状态。
+    pub run_state: mpsc::UnboundedReceiver<bool>,
+    /// 单行提示文案。
+    pub hints: mpsc::UnboundedReceiver<String>,
+    /// 排队中的输入列表。
+    pub queued: mpsc::UnboundedReceiver<Vec<String>>,
+    /// TUI 提交给产品层的输入。
+    pub input: mpsc::UnboundedSender<UiInput>,
+}
 
 /// 页脚的附加统计信息。
 #[derive(Debug, Clone, Default)]
@@ -31,6 +83,16 @@ pub struct FooterInfo {
     pub reasoning_effort: Option<String>,
     /// 当前 git 分支。
     pub branch: String,
+}
+
+impl FooterInfo {
+    /// 仅设置分支、其余取默认值的兜底构造（notice 模式）。
+    pub fn with_branch(branch: String) -> Self {
+        Self {
+            branch,
+            ..Self::default()
+        }
+    }
 }
 
 /// 模型选择器中的一条候选。

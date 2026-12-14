@@ -296,31 +296,35 @@ fn log_model_switched(model: &Model) {
     );
 }
 
+/// `/model` 命令的借用视图，收口长参数。
+pub(crate) struct ModelCmdCtx<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) env: &'a Env,
+    pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
+    pub(crate) overrides: &'a [ModelOverride],
+    pub(crate) provider: &'a mut OpenAiProvider,
+    pub(crate) model: &'a mut Model,
+    pub(crate) model_ui_tx: &'a mpsc::UnboundedSender<ModelUi>,
+    pub(crate) info_tx: &'a mpsc::UnboundedSender<String>,
+    pub(crate) notice_tx: &'a mpsc::UnboundedSender<String>,
+    pub(crate) events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
 /// 执行 TUI 的 `/model`：无参数或未命中时打开选择器，命中时切换模型。
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_model_command(
     arg: &str,
-    config: &Config,
-    env: &Env,
-    choices: &mut Vec<tc_config::ModelChoice>,
-    overrides: &[ModelOverride],
-    provider: &mut OpenAiProvider,
-    model: &mut Model,
-    model_ui_tx: &mpsc::UnboundedSender<ModelUi>,
-    info_tx: &mpsc::UnboundedSender<String>,
-    notice_tx: &mpsc::UnboundedSender<String>,
-    events: &mpsc::UnboundedSender<AgentEvent>,
+    ctx: &mut ModelCmdCtx<'_>,
 ) -> Option<tc_config::ModelSelection> {
     let arg = arg.trim();
     let cached = if arg.is_empty() {
         None
     } else {
-        tc_config::find_model_choice(choices, arg).ok().cloned()
+        tc_config::find_model_choice(ctx.choices, arg).ok().cloned()
     };
     let report = if arg.is_empty() || cached.is_none() {
-        let report = refresh_catalog(config, env, choices, None).await;
+        let report = refresh_catalog(ctx.config, ctx.env, ctx.choices, None).await;
         // 重新发现的模型是纯 base，补应用覆盖后再供选择与切换。
-        apply_all_overrides(choices, overrides);
+        apply_all_overrides(ctx.choices, ctx.overrides);
         Some(report)
     } else {
         None
@@ -330,22 +334,23 @@ pub(crate) async fn apply_model_command(
         .map(|value| value.status.clone())
         .unwrap_or_default();
     if arg.is_empty() {
-        open_model_selector(choices, model, "", &status, model_ui_tx);
+        open_model_selector(ctx.choices, ctx.model, "", &status, ctx.model_ui_tx);
         return None;
     }
-    let choice = cached.or_else(|| tc_config::find_model_choice(choices, arg).ok().cloned());
+    let choice =
+        cached.or_else(|| tc_config::find_model_choice(ctx.choices, arg).ok().cloned());
     match choice {
         Some(choice) => match runtime_from_choice(&choice) {
             Ok((next_provider, next_model)) => {
-                *provider = next_provider;
-                *model = next_model;
-                log_model_switched(model);
-                let _ = info_tx.send(format!(
+                *ctx.provider = next_provider;
+                *ctx.model = next_model;
+                log_model_switched(ctx.model);
+                let _ = ctx.info_tx.send(format!(
                     "model switched to {}/{}",
                     choice.provider, choice.model.id
                 ));
-                let _ = events.send(AgentEvent::ModelSwitched {
-                    model: format!("{}/{}", model.provider, model.id),
+                let _ = ctx.events.send(AgentEvent::ModelSwitched {
+                    model: format!("{}/{}", ctx.model.provider, ctx.model.id),
                 });
                 Some(tc_config::ModelSelection {
                     provider: choice.provider.clone(),
@@ -353,12 +358,12 @@ pub(crate) async fn apply_model_command(
                 })
             }
             Err(error) => {
-                let _ = notice_tx.send(error.to_string());
+                let _ = ctx.notice_tx.send(error.to_string());
                 None
             }
         },
         None => {
-            open_model_selector(choices, model, arg, &status, model_ui_tx);
+            open_model_selector(ctx.choices, ctx.model, arg, &status, ctx.model_ui_tx);
             None
         }
     }
@@ -644,16 +649,18 @@ mod tests {
         assert!(
             apply_model_command(
                 "",
-                &config,
-                &env,
-                &mut choices,
-                &[],
-                &mut provider,
-                &mut model,
-                &model_ui_tx,
-                &info_tx,
-                &notice_tx,
-                &events_tx,
+                &mut ModelCmdCtx {
+                    config: &config,
+                    env: &env,
+                    choices: &mut choices,
+                    overrides: &[],
+                    provider: &mut provider,
+                    model: &mut model,
+                    model_ui_tx: &model_ui_tx,
+                    info_tx: &info_tx,
+                    notice_tx: &notice_tx,
+                    events: &events_tx,
+                },
             )
             .await
             .is_none()
@@ -674,16 +681,18 @@ mod tests {
         assert_eq!(
             apply_model_command(
                 "b/two",
-                &config,
-                &env,
-                &mut choices,
-                &[],
-                &mut provider,
-                &mut model,
-                &model_ui_tx,
-                &info_tx,
-                &notice_tx,
-                &events_tx,
+                &mut ModelCmdCtx {
+                    config: &config,
+                    env: &env,
+                    choices: &mut choices,
+                    overrides: &[],
+                    provider: &mut provider,
+                    model: &mut model,
+                    model_ui_tx: &model_ui_tx,
+                    info_tx: &info_tx,
+                    notice_tx: &notice_tx,
+                    events: &events_tx,
+                },
             )
             .await,
             Some(tc_config::ModelSelection {
@@ -709,16 +718,18 @@ mod tests {
         assert!(
             apply_model_command(
                 "missing",
-                &config,
-                &env,
-                &mut choices,
-                &[],
-                &mut provider,
-                &mut model,
-                &model_ui_tx,
-                &info_tx,
-                &notice_tx,
-                &events_tx,
+                &mut ModelCmdCtx {
+                    config: &config,
+                    env: &env,
+                    choices: &mut choices,
+                    overrides: &[],
+                    provider: &mut provider,
+                    model: &mut model,
+                    model_ui_tx: &model_ui_tx,
+                    info_tx: &info_tx,
+                    notice_tx: &notice_tx,
+                    events: &events_tx,
+                },
             )
             .await
             .is_none()
