@@ -296,7 +296,8 @@ impl ResumeSelectorState {
 
 /// 可补全的内置命令。
 const BUILTIN_COMMANDS: &[&str] = &[
-    "/plan", "/new", "/resume", "/compact", "/model", "/tune", "/quit", "/exit", "/fork", "/lineage",
+    "/plan", "/new", "/resume", "/compact", "/model", "/tune", "/editor", "/quit", "/exit", "/fork",
+    "/lineage",
 ];
 
 /// 命令匹配打分：前缀优于子串，子串优于子序列。
@@ -1133,9 +1134,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_commands_include_fork_and_lineage() {
+    fn builtin_commands_include_fork_lineage_and_editor() {
         assert!(BUILTIN_COMMANDS.contains(&"/fork"));
         assert!(BUILTIN_COMMANDS.contains(&"/lineage"));
+        assert!(BUILTIN_COMMANDS.contains(&"/editor"));
     }
 
     #[test]
@@ -1217,6 +1219,7 @@ mod tests {
         assert_eq!(
             view.suggestions,
             vec![
+                "/editor".to_owned(),
                 "/exit".to_owned(),
                 "/new".to_owned(),
                 "/resume".to_owned(),

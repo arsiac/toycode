@@ -1,6 +1,7 @@
 //! 终端事件循环：只消费事件流，不直接调用 Agent。
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -11,12 +12,14 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use futures::StreamExt;
-use ratatui::Terminal;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use ratatui::backend::CrosstermBackend;
 use ratatui_textarea::CursorMove;
 use tc_core::AgentEvent;
 use tokio::sync::mpsc;
+use tracing::debug;
 
+use crate::EditorUi;
 use crate::FooterInfo;
 use crate::ModelUi;
 use crate::ResumeUi;
@@ -25,6 +28,7 @@ use crate::TuneFieldKind;
 use crate::TuneUi;
 use crate::UiInput;
 use crate::clipboard;
+use crate::editor;
 use crate::render;
 use crate::selection::{Gesture, SelectionGesture};
 use crate::view::ViewState;
@@ -43,10 +47,12 @@ pub async fn run_tui(
     mut session_ui: mpsc::UnboundedReceiver<SessionUi>,
     mut resume_ui: mpsc::UnboundedReceiver<ResumeUi>,
     mut tune_ui: mpsc::UnboundedReceiver<TuneUi>,
+    mut editor_ui: mpsc::UnboundedReceiver<EditorUi>,
     mut run_state: mpsc::UnboundedReceiver<bool>,
     mut hints: mpsc::UnboundedReceiver<String>,
     mut queued: mpsc::UnboundedReceiver<Vec<String>>,
     cwd: impl Into<String>,
+    cache_dir: PathBuf,
     show_thinking: bool,
 ) -> io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
@@ -57,9 +63,15 @@ pub async fn run_tui(
         EnableBracketedPaste
     )?;
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
+    // 用全屏 viewport 避免 ratatui 首帧发 DSR 查光标位置，与 EventStream 争抢 stdin。
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fullscreen,
+        },
+    )?;
     let mut view = ViewState::new(cwd, show_thinking);
-    let mut keys = EventStream::new();
+    let mut keys: Option<EventStream> = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut scroll_tick = tokio::time::interval(Duration::from_millis(50));
     let mut gesture = SelectionGesture::new();
@@ -86,13 +98,21 @@ pub async fn run_tui(
             Some(ui) = session_ui.recv() => view.apply_session_ui(ui),
             Some(ui) = resume_ui.recv() => view.apply_resume_ui(ui),
             Some(ui) = tune_ui.recv() => view.apply_tune_ui(ui),
+            Some(EditorUi::Open) = editor_ui.recv() => {
+                if let Err(error) =
+                    open_external_editor(&mut terminal, &mut view, &mut keys, &cache_dir)
+                {
+                    result = Err(error);
+                    break;
+                }
+            }
             Some(info) = footer_info.recv() => view.footer = info,
             Some(text) = model_info.recv() => view.push_info(text),
             Some(message) = model_ui.recv() => view.apply_model_ui(message),
             Some(running) = run_state.recv() => view.running = running,
             Some(text) = hints.recv() => view.set_notice(text),
             Some(list) = queued.recv() => view.set_queued(list),
-            Some(event) = keys.next() => match event {
+            Some(event) = next_key(&mut keys) => match event {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                     match handle_key(key, &mut view, &input) {
                         Ok(true) => break,
@@ -137,6 +157,106 @@ pub async fn run_tui(
         )
     });
     result.and(restored)
+}
+
+/// 从可选事件流读取下一个按键；流被移除时永久 pending。
+async fn next_key(keys: &mut Option<EventStream>) -> Option<io::Result<Event>> {
+    match keys.as_mut() {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 编辑器结束后恢复终端与事件流的 guard，覆盖所有返回路径。
+struct TerminalRestoreGuard<'a> {
+    keys: &'a mut Option<EventStream>,
+    err: &'a mut Option<io::Error>,
+}
+
+impl Drop for TerminalRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let result = crossterm::terminal::enable_raw_mode().and_then(|()| {
+            execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste
+            )
+        });
+        if let Err(error) = result {
+            *self.err = Some(error);
+        }
+        // 无论恢复是否成功都重建事件流，否则后续按键无响应。
+        *self.keys = Some(EventStream::new());
+    }
+}
+
+/// 挂起终端、调用编辑器、恢复终端并回填输入框。
+///
+/// 仅终端生命周期错误经 Err 上报，编辑器侧错误内部消化为提示。
+fn open_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    view: &mut ViewState,
+    keys: &mut Option<EventStream>,
+    cache_dir: &Path,
+) -> io::Result<()> {
+    // 停掉 crossterm 后台读线程，避免与编辑器争抢 stdin。
+    drop(keys.take());
+
+    crossterm::terminal::disable_raw_mode()?;
+    execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )?;
+
+    let mut restore_err: Option<io::Error> = None;
+    let guard = TerminalRestoreGuard {
+        keys,
+        err: &mut restore_err,
+    };
+    let outcome = editor::edit("", cache_dir);
+    // 显式 drop：立即恢复终端，再检查恢复错误并回填。
+    drop(guard);
+    if let Some(error) = restore_err {
+        return Err(error);
+    }
+
+    // 重建 Terminal 丢弃旧 buffer，下一帧全量重绘。避免用 terminal.clear()——
+    // 后者会发 DSR 查光标位置，与刚 drop、尚未退出的 EventStream 读线程争抢 stdin。
+    let backend = CrosstermBackend::new(io::stdout());
+    *terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fullscreen,
+        },
+    )?;
+
+    // 只记录结果形态，不记录文本内容，避免日志泄露提示词。
+    match &outcome {
+        Ok(Some(text)) => debug!(chars = text.chars().count(), "editor returned text"),
+        Ok(None) => debug!("editor returned no text"),
+        Err(error) => debug!(%error, "editor I/O error"),
+    }
+    match outcome {
+        Ok(Some(text)) => {
+            // 编辑器保存时普遍追加结尾换行，回填前去掉，避免输入框末尾多一空行。
+            let trimmed = text.trim_end_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                view.set_notice("No changes from editor");
+            } else {
+                view.set_input(trimmed);
+                view.update_completion();
+                view.set_notice("Loaded from editor");
+            }
+        }
+        Ok(None) => {
+            view.set_notice("Editor not configured or exited with an error (set VISUAL or EDITOR)")
+        }
+        Err(_) => view.set_notice("Editor exited with an error (temporary file I/O failed)"),
+    }
+    Ok(())
 }
 
 /// 将粘贴文本插入输入框，换行按文本保留而非提交。
@@ -565,6 +685,13 @@ mod tests {
     use crate::ModelChoiceInfo;
     use crate::ResumeUi;
     use crate::SessionPreviewInfo;
+
+    #[tokio::test]
+    async fn next_key_pending_when_stream_absent() {
+        let mut keys: Option<EventStream> = None;
+        let result = tokio::time::timeout(Duration::from_millis(20), next_key(&mut keys)).await;
+        assert!(result.is_err(), "absent event stream should stay pending");
+    }
 
     #[test]
     fn emacs_keys_come_from_textarea() {

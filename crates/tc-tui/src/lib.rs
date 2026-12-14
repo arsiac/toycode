@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod clipboard;
+pub mod editor;
 pub mod print;
 pub mod render;
 pub mod selection;
@@ -138,6 +139,12 @@ pub enum TuneUi {
         /// 字段列表。
         fields: Vec<TuneFieldInfo>,
     },
+}
+
+/// 产品层发给 TUI 的编辑器消息。
+pub enum EditorUi {
+    /// 打开默认编辑器，保存后回填输入框。
+    Open,
 }
 
 /// 产品层发给 TUI 的会话切换消息。

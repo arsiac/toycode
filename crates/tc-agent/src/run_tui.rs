@@ -13,7 +13,8 @@ use tc_core::{
     AgentEvent, AgentMessage, AgentOptions, ExtensionRegistry, run_agent_with_extensions,
 };
 use tc_tui::{
-    FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneUi, UiInput, run_tui,
+    EditorUi, FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneUi, UiInput,
+    run_tui,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -87,6 +88,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
     let (session_ui_tx, session_ui_rx) = mpsc::unbounded_channel::<SessionUi>();
     let (resume_ui_tx, resume_ui_rx) = mpsc::unbounded_channel::<ResumeUi>();
     let (tune_ui_tx, tune_ui_rx) = mpsc::unbounded_channel::<TuneUi>();
+    let (editor_ui_tx, editor_ui_rx) = mpsc::unbounded_channel::<EditorUi>();
     let (run_state_tx, run_state_rx) = mpsc::unbounded_channel::<bool>();
     let (hint_tx, hint_rx) = mpsc::unbounded_channel::<String>();
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<String>>();
@@ -98,6 +100,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         .map(|path| short_cwd(path, home))
         .unwrap_or_default();
     let branch = cwd_path.and_then(git_branch).unwrap_or_default();
+    let cache_dir = tc_config::cache_dir(Profile::current(), env);
     let tui = tokio::spawn(run_tui(
         events_rx,
         input_tx,
@@ -110,10 +113,12 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         session_ui_rx,
         resume_ui_rx,
         tune_ui_rx,
+        editor_ui_rx,
         run_state_rx,
         hint_rx,
         queue_rx,
         cwd,
+        cache_dir,
         config.display.thinking,
     ));
 
@@ -311,6 +316,10 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                         match handled {
                             TuiCommandResult::Quit => break,
                             TuiCommandResult::Continue => continue,
+                            TuiCommandResult::OpenEditor => {
+                                let _ = editor_ui_tx.send(EditorUi::Open);
+                                continue;
+                            }
                             TuiCommandResult::NewSession(fresh) => {
                                 session = fresh;
                                 let _ = session_ui_tx.send(SessionUi::Reset {
@@ -461,6 +470,10 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                                 } else if tune_arg(other).is_some() {
                                     let _ = hint_tx.send(
                                         "Command unavailable while running: /tune".to_owned(),
+                                    );
+                                } else if other == "editor" || other.starts_with("editor ") {
+                                    let _ = hint_tx.send(
+                                        "Command unavailable while running: /editor".to_owned(),
                                     );
                                 } else if other == "compact" {
                                     if compact_running {
@@ -663,6 +676,7 @@ pub(crate) async fn run_tui_notice(
     let (run_state_tx, run_state_rx) = mpsc::unbounded_channel::<bool>();
     let (hint_tx, hint_rx) = mpsc::unbounded_channel::<String>();
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<String>>();
+    let (editor_ui_tx, editor_ui_rx) = mpsc::unbounded_channel::<EditorUi>();
 
     let _ = status_tx.send(extensions.active_tool_names());
     let _ = session_ui_tx.send(SessionUi::Reset {
@@ -675,6 +689,7 @@ pub(crate) async fn run_tui_notice(
         .map(|path| short_cwd(path, home))
         .unwrap_or_default();
     let branch = cwd_path.and_then(git_branch).unwrap_or_default();
+    let cache_dir = tc_config::cache_dir(Profile::current(), env);
     let _ = info_tx.send(FooterInfo {
         branch,
         ..FooterInfo::default()
@@ -686,6 +701,7 @@ pub(crate) async fn run_tui_notice(
         model_ui_tx,
         resume_ui_tx,
         tune_ui_tx,
+        editor_ui_tx,
         run_state_tx,
         queue_tx,
     ));
@@ -702,10 +718,12 @@ pub(crate) async fn run_tui_notice(
         session_ui_rx,
         resume_ui_rx,
         tune_ui_rx,
+        editor_ui_rx,
         run_state_rx,
         hint_rx,
         queue_rx,
         cwd,
+        cache_dir,
         config.display.thinking,
     ));
 
@@ -759,6 +777,8 @@ enum TuiCommandResult {
     NewSession(Session),
     /// 分叉会话，返回结果供主循环替换与广播。
     Forked(ForkResult),
+    /// 打开默认编辑器编辑提示词。
+    OpenEditor,
 }
 
 /// 后台生成压缩摘要：只拿会话快照，不持有 `&mut session`。
@@ -993,6 +1013,10 @@ fn handle_tui_command(
             let _ = status_tx.send(extensions.active_tool_names());
         }
         "new" => return Ok(TuiCommandResult::NewSession(manager.create()?)),
+        // /editor 忽略参数，带参形式与裸指令等价。
+        cmd if cmd == "editor" || cmd.starts_with("editor ") => {
+            return Ok(TuiCommandResult::OpenEditor);
+        }
         "fork" => match manager.fork(session) {
             Ok(result) => return Ok(TuiCommandResult::Forked(result)),
             Err(error) => {
@@ -1137,6 +1161,40 @@ mod tests {
             )
             .unwrap(),
             TuiCommandResult::Continue
+        ));
+    }
+
+    #[test]
+    fn editor_command_opens_editor() {
+        let (status_tx, _status_rx) = mpsc::unbounded_channel();
+        let (hint_tx, _hint_rx) = mpsc::unbounded_channel();
+        let mut manager = SessionManager::in_memory();
+        let session = Session::new();
+        let extensions = ExtensionRegistry::new();
+        assert!(matches!(
+            handle_tui_command(
+                "editor",
+                &extensions,
+                &status_tx,
+                &hint_tx,
+                &mut manager,
+                &session
+            )
+            .unwrap(),
+            TuiCommandResult::OpenEditor
+        ));
+        // 参数按方案忽略，带参形式与裸指令等价。
+        assert!(matches!(
+            handle_tui_command(
+                "editor foo bar",
+                &extensions,
+                &status_tx,
+                &hint_tx,
+                &mut manager,
+                &session
+            )
+            .unwrap(),
+            TuiCommandResult::OpenEditor
         ));
     }
 
