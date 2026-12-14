@@ -10,7 +10,10 @@ use tc_core::model::{ContentBlock, Usage};
 use tc_core::{AgentEvent, AgentMessage};
 use tracing::info;
 
-use crate::{FooterInfo, ModelChoiceInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi};
+use crate::{
+    FooterInfo, ModelChoiceInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneFieldInfo,
+    TuneFieldKind, TuneUi,
+};
 
 /// 选择器一次最多显示的候选数。
 pub(crate) const MAX_MODEL_VISIBLE: usize = 10;
@@ -196,6 +199,46 @@ impl ModelSelectorState {
     }
 }
 
+/// 参数弹窗的状态。
+pub(crate) struct TuneSelectorState {
+    /// 当前模型标识。
+    pub(crate) model: String,
+    /// 可编辑字段列表。
+    pub(crate) fields: Vec<TuneFieldInfo>,
+    /// 当前选中行。
+    pub(crate) selected: usize,
+    /// 正在编辑的字段，None 表示未编辑。
+    pub(crate) editing: Option<TuneFieldKind>,
+    /// 编辑缓冲区。
+    pub(crate) buffer: String,
+}
+
+impl TuneSelectorState {
+    fn new(model: String, fields: Vec<TuneFieldInfo>) -> Self {
+        Self {
+            model,
+            fields,
+            selected: 0,
+            editing: None,
+            buffer: String::new(),
+        }
+    }
+
+    /// 更新字段快照并保留选中位置。
+    fn update(&mut self, model: String, fields: Vec<TuneFieldInfo>) {
+        self.model = model;
+        self.fields = fields;
+        self.selected = self.selected.min(self.fields.len().saturating_sub(1));
+        self.editing = None;
+        self.buffer.clear();
+    }
+
+    /// 当前选中字段。
+    pub(crate) fn selected_field(&self) -> Option<&TuneFieldInfo> {
+        self.fields.get(self.selected)
+    }
+}
+
 /// 会话恢复面板的状态。
 pub(crate) struct ResumeSelectorState {
     /// 按最后活动时间降序排列的候选会话。
@@ -253,7 +296,7 @@ impl ResumeSelectorState {
 
 /// 可补全的内置命令。
 const BUILTIN_COMMANDS: &[&str] = &[
-    "/plan", "/new", "/resume", "/compact", "/model", "/quit", "/exit", "/fork", "/lineage",
+    "/plan", "/new", "/resume", "/compact", "/model", "/tune", "/quit", "/exit", "/fork", "/lineage",
 ];
 
 /// 命令匹配打分：前缀优于子串，子串优于子序列。
@@ -375,6 +418,7 @@ pub struct ViewState {
     pub(crate) last_ctrl_d: Option<Instant>,
     pub(crate) model_selector: Option<ModelSelectorState>,
     pub(crate) resume_selector: Option<ResumeSelectorState>,
+    pub(crate) tune_selector: Option<TuneSelectorState>,
     /// 抽屉预览期间替代 transcript 的历史条目，关闭抽屉后清空。
     pub(crate) preview_entries: Option<Vec<Entry>>,
     pub(crate) scroll: ScrollState,
@@ -526,6 +570,7 @@ impl ViewState {
             last_ctrl_d: None,
             model_selector: None,
             resume_selector: None,
+            tune_selector: None,
             preview_entries: None,
             scroll: ScrollState::Follow,
             scroll_offset: 0,
@@ -713,6 +758,7 @@ impl ViewState {
         self.close_completion();
         self.close_model_selector();
         self.close_resume_selector();
+        self.close_tune_selector();
         self.entries.clear();
         self.preview_entries = None;
         self.pending.clear();
@@ -874,6 +920,28 @@ impl ViewState {
             self.preview_entries = None;
             self.scroll = selector.saved_scroll;
         }
+    }
+
+    /// 应用产品层发来的参数弹窗消息。
+    pub fn apply_tune_ui(&mut self, message: TuneUi) {
+        match message {
+            TuneUi::Open { model, fields } => {
+                self.close_completion();
+                self.close_model_selector();
+                self.close_resume_selector();
+                self.tune_selector = Some(TuneSelectorState::new(model, fields));
+            }
+            TuneUi::Update { model, fields } => {
+                if let Some(selector) = self.tune_selector.as_mut() {
+                    selector.update(model, fields);
+                }
+            }
+        }
+    }
+
+    /// 关闭参数弹窗。
+    pub fn close_tune_selector(&mut self) {
+        self.tune_selector = None;
     }
 
     /// 相对滚动会话历史，切到固定偏移。
@@ -1153,6 +1221,7 @@ mod tests {
                 "/new".to_owned(),
                 "/resume".to_owned(),
                 "/model".to_owned(),
+                "/tune".to_owned(),
                 "/lineage".to_owned()
             ]
         );

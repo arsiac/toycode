@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use crate::model::{format_model_list, refresh_catalog, runtime_from_choice, select_choice};
 use crate::run_once::run_once;
 use crate::run_tui::{NoticeHints, TuiRun, run_tui_mode, run_tui_notice, run_tui_setup};
+use crate::tune::{TuneState, apply_all_overrides, effective_for_config};
 use crate::{RunMode, RunOptions};
 
 /// 把工作目录缩写为 `~` 前缀形式。
@@ -201,12 +202,22 @@ pub(crate) async fn handle_command(
     provider: &OpenAiProvider,
     model: &Model,
     choices: &mut Vec<tc_config::ModelChoice>,
+    overrides: &[tc_config::ModelOverride],
 ) -> Result<(), Box<dyn Error>> {
     let (name, arg) = command
         .split_once(char::is_whitespace)
         .unwrap_or((command, ""));
     let mut manager = SessionManager::new(Profile::current(), env);
     match name {
+        "tune" => {
+            let mut state = TuneState::load(Profile::current(), env);
+            let message = crate::tune::apply_text_command(arg, &model.provider, &model.id, &mut state)
+                .map_err(|error| -> Box<dyn Error> { error.into() })?;
+            let merged = effective_for_config(config, &state);
+            apply_all_overrides(choices, &merged);
+            state.save(Profile::current(), env);
+            eprintln!("[tune] {message}");
+        }
         "model" => {
             let arg = arg.trim();
             let cached = if arg.is_empty() {
@@ -215,7 +226,9 @@ pub(crate) async fn handle_command(
                 tc_config::find_model_choice(choices, arg).ok().cloned()
             };
             let status = if arg.is_empty() || cached.is_none() {
-                Some(refresh_catalog(config, env, choices, None).await.status)
+                let report = refresh_catalog(config, env, choices, None).await;
+                apply_all_overrides(choices, overrides);
+                Some(report.status)
             } else {
                 None
             };
@@ -444,7 +457,10 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
     if !config.providers.contains_key(&provider_id) {
         return Err(tc_config::ConfigError::ProviderNotFound(provider_id).into());
     }
+    let tune_state = TuneState::load(Profile::current(), env);
+    let overrides = effective_for_config(config, &tune_state);
     let report = refresh_catalog(config, env, &mut choices, None).await;
+    apply_all_overrides(&mut choices, &overrides);
     info!(status = %report.status, provider = %provider_id, "model catalog snapshot ready");
     let (choice, notice) = if has_candidates(&choices, &provider_id) {
         (
@@ -530,6 +546,8 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                 continue_session,
                 initial_prompt,
                 setup_notice: notice.clone(),
+                tune_state,
+                overrides,
             })
             .await
         }
@@ -547,6 +565,7 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                 extensions,
                 options,
                 &mut choices,
+                &overrides,
             )
             .await
         }
@@ -644,6 +663,7 @@ mod tests {
             session: tc_config::SessionConfig::default(),
             display: tc_config::DisplayConfig::default(),
             tools: tc_config::ToolsConfig::default(),
+            overrides: Vec::new(),
             providers: BTreeMap::new(),
         }
     }
@@ -688,6 +708,12 @@ mod tests {
             timeout: 30,
             api_key: Some("key".to_owned()),
             default: false,
+            base_model: tc_config::ModelEntry {
+                id: model.to_owned(),
+                context_window: 8192,
+                reasoning: false,
+                reasoning_effort: None,
+            },
             model: tc_config::ModelEntry {
                 id: model.to_owned(),
                 context_window: 8192,
@@ -903,13 +929,14 @@ mod tests {
             session: tc_config::SessionConfig::default(),
             display: tc_config::DisplayConfig::default(),
             tools: tc_config::ToolsConfig::default(),
+            overrides: Vec::new(),
             providers: std::collections::BTreeMap::new(),
         };
         let provider = OpenAiProvider::new("http://localhost", "k");
         let model = Model::new("m", "fake");
         let mut choices = Vec::new();
 
-        handle_command("fork", &config, &env, &provider, &model, &mut choices)
+        handle_command("fork", &config, &env, &provider, &model, &mut choices, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -919,7 +946,7 @@ mod tests {
         );
         assert_eq!(manager.lineage().children_of(&parent_id).len(), 1);
 
-        handle_command("lineage", &config, &env, &provider, &model, &mut choices)
+        handle_command("lineage", &config, &env, &provider, &model, &mut choices, &[])
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&cwd);

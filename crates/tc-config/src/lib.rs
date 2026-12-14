@@ -58,13 +58,17 @@ mod model_ref;
 mod paths;
 pub mod selection;
 
-pub use loader::{load, parse_env_file};
+pub use loader::{load, load_overrides, parse_env_file, save_overrides};
 pub use model_ref::find_model_choice;
 pub use paths::{cache_dir, config_dirs, config_file_path, data_dir};
 pub use selection::{
     CliSelection, ModelSelection, ResolvedSelection, load_selection, resolve_selection,
     save_selection,
 };
+
+/// 指令覆盖的持久化文件名，位于 data_dir。
+// 与 config.toml 的 [[override]] 分层存储。
+pub const PARAMS_FILE: &str = "override.toml";
 
 /// 配置目录选择的构建类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +100,33 @@ pub struct ModelEntry {
     /// 是否开启思考。
     pub reasoning: bool,
     /// 思考等级，发送到 OpenAI 兼容端点的 reasoning_effort。
+    pub reasoning_effort: Option<String>,
+}
+
+/// 覆盖来源：决定优先级与弹窗标签，Params 高于 Config。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OverrideSource {
+    /// 来自 config.toml 的声明式覆盖。
+    Config,
+    /// 来自 override.toml 或 /tune 的指令覆盖。
+    Params,
+}
+
+/// 模型级强制覆盖，按 (provider, model) 定位。
+// reasoning_effort 为 Some("") 时表示显式清空该字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOverride {
+    /// provider 配置键。
+    pub provider: String,
+    /// 模型 ID。
+    pub model: String,
+    /// 覆盖来源。
+    pub source: OverrideSource,
+    /// 上下文窗口大小。
+    pub context_window: Option<u32>,
+    /// 是否开启思考。
+    pub reasoning: Option<bool>,
+    /// 思考等级；Some("") 表示显式清空。
     pub reasoning_effort: Option<String>,
 }
 
@@ -191,7 +222,9 @@ pub struct ModelChoice {
     pub api_key: Option<String>,
     /// 是否为 provider 配置的默认模型。
     pub default: bool,
-    /// 模型配置。
+    /// 未应用任何覆盖的纯基线，用于全量重建。
+    pub base_model: ModelEntry,
+    /// 当前生效的模型配置（base_model 应用覆盖后的结果）。
     pub model: ModelEntry,
 }
 
@@ -279,6 +312,8 @@ pub struct Config {
     pub display: DisplayConfig,
     /// 工具启用与停用配置。
     pub tools: ToolsConfig,
+    /// 仅 config.toml 的 [[override]]；Params 层由 TuneState 独占。
+    pub overrides: Vec<ModelOverride>,
     /// provider 配置集合。
     pub providers: BTreeMap<String, ProviderEntry>,
 }
@@ -337,6 +372,18 @@ pub enum ConfigError {
     /// 环境变量名为空。
     #[error("api_key_env must not be empty")]
     EmptyApiKeyEnv,
+    /// override 重复。
+    #[error("duplicate override for {0}/{1}")]
+    DuplicateOverride(String, String),
+    /// override 指向不存在的 provider。
+    #[error("override provider not found: {0}")]
+    OverrideProviderNotFound(String),
+    /// override 三项参数全空。
+    #[error("override for {0}/{1} has no fields")]
+    EmptyOverride(String, String),
+    /// 上下文窗口为零。
+    #[error("context_window must be greater than zero")]
+    InvalidContextWindow,
 }
 
 /// API Key 来源问题。
@@ -436,6 +483,38 @@ impl Env {
     }
 }
 
+/// 合并 Config 与 Params 两层覆盖，按 source 排序且不去重。
+// 保留两层全部条目，由 apply_overrides 逐字段应用。
+pub fn effective_overrides(
+    config_overrides: &[ModelOverride],
+    cmd_overrides: &[ModelOverride],
+) -> Vec<ModelOverride> {
+    let mut merged = Vec::with_capacity(config_overrides.len() + cmd_overrides.len());
+    merged.extend_from_slice(config_overrides);
+    merged.extend_from_slice(cmd_overrides);
+    merged.sort_by_key(|item| item.source);
+    merged
+}
+
+/// 按 (provider, model) 应用覆盖到模型配置。
+// Some("") 的 reasoning_effort 显式清空为 None；其余 None 表示不覆盖。
+pub fn apply_overrides(overrides: &[ModelOverride], provider: &str, model: &mut ModelEntry) {
+    for item in overrides
+        .iter()
+        .filter(|item| item.provider == provider && item.model == model.id)
+    {
+        if let Some(value) = item.context_window {
+            model.context_window = value;
+        }
+        if let Some(value) = item.reasoning {
+            model.reasoning = value;
+        }
+        if let Some(value) = &item.reasoning_effort {
+            model.reasoning_effort = (!value.is_empty()).then(|| value.clone());
+        }
+    }
+}
+
 impl Config {
     /// 选取 provider 并解析 API Key，进程环境变量优先于 env_file。
     pub fn resolve(&self, id: Option<&str>, env: &Env) -> Result<ResolvedProvider, ConfigError> {
@@ -502,6 +581,7 @@ impl Config {
                     api_key: api_key.clone(),
                     default: entry.default_model.as_deref() == Some(model.id.as_str())
                         || self.defaults.model.as_deref() == Some(model.id.as_str()),
+                    base_model: model.clone(),
                     model: model.clone(),
                 });
             }

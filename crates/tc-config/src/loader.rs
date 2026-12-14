@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
 
-use super::paths::{config_dirs, config_file_path, resolve_env_file};
+use super::paths::{config_dirs, config_file_path, data_dir, resolve_env_file};
 use super::{
     CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS,
     DEFAULT_LOG_LEVEL, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS,
-    DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig, ModelEntry, Profile,
-    ProviderEntry, SessionConfig, ToolsConfig,
+    DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig, ModelEntry, ModelOverride,
+    OverrideSource, PARAMS_FILE, Profile, ProviderEntry, SessionConfig, ToolsConfig,
 };
 
 /// 在候选目录中查找并加载第一份存在的配置；没有配置时生成默认配置。
@@ -75,6 +76,9 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
         },
         None => DefaultConfig::default(),
     };
+    if defaults.context_window == Some(0) {
+        return Err(ConfigError::InvalidContextWindow);
+    }
     let logging = match raw.logging {
         Some(value) => LoggingConfig {
             level: value.level.unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned()),
@@ -118,11 +122,12 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
             Some(name) => Some(resolve_env_file(&name, dir)?),
             None => None,
         };
-        let models = entry
-            .models
-            .unwrap_or_default()
-            .into_iter()
-            .map(|model| ModelEntry {
+        let mut models = Vec::new();
+        for model in entry.models.unwrap_or_default() {
+            if model.context_window == Some(0) {
+                return Err(ConfigError::InvalidContextWindow);
+            }
+            models.push(ModelEntry {
                 id: model.id,
                 context_window: model
                     .context_window
@@ -135,8 +140,8 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
                 reasoning_effort: model
                     .reasoning_effort
                     .or_else(|| defaults.reasoning_effort.clone()),
-            })
-            .collect();
+            });
+        }
         providers.insert(
             id.clone(),
             ProviderEntry {
@@ -152,14 +157,152 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
             },
         );
     }
+    let overrides = parse_overrides(raw.override_, &providers)?;
     Ok(Config {
         defaults,
         logging,
         session,
         display,
         tools,
+        overrides,
         providers,
     })
+}
+
+/// 解析 config.toml 的 [[override]]，仅 Config 层并严格校验。
+// 同一 (provider, model) 重复、provider 不存在或字段全空均报错。
+fn parse_overrides(
+    raw: Vec<RawOverride>,
+    providers: &BTreeMap<String, ProviderEntry>,
+) -> Result<Vec<ModelOverride>, ConfigError> {
+    let mut seen = BTreeMap::new();
+    let mut result = Vec::with_capacity(raw.len());
+    for item in raw {
+        if !providers.contains_key(&item.provider) {
+            return Err(ConfigError::OverrideProviderNotFound(item.provider));
+        }
+        let key = (item.provider.clone(), item.model.clone());
+        if seen.contains_key(&key) {
+            return Err(ConfigError::DuplicateOverride(key.0, key.1));
+        }
+        seen.insert(key, ());
+        if item.context_window == Some(0) {
+            return Err(ConfigError::InvalidContextWindow);
+        }
+        if item.context_window.is_none()
+            && item.reasoning.is_none()
+            && item.reasoning_effort.is_none()
+        {
+            return Err(ConfigError::EmptyOverride(item.provider, item.model));
+        }
+        result.push(ModelOverride {
+            provider: item.provider,
+            model: item.model,
+            source: OverrideSource::Config,
+            context_window: item.context_window,
+            reasoning: item.reasoning,
+            reasoning_effort: item.reasoning_effort,
+        });
+    }
+    Ok(result)
+}
+
+/// 读取 override.toml 的指令覆盖；宽容处理非法条目，不阻断启动。
+// provider 不存在、字段非法或全空的条目被忽略并记日志。
+pub fn load_overrides(profile: Profile, env: &super::Env) -> Vec<ModelOverride> {
+    let path = data_dir(profile, env).join(PARAMS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "failed to read params file");
+            return Vec::new();
+        }
+    };
+    let raw: RawParams = match toml::from_str(&text) {
+        Ok(raw) => raw,
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "failed to parse params file");
+            return Vec::new();
+        }
+    };
+    let mut seen = BTreeMap::new();
+    let mut result = Vec::with_capacity(raw.override_.len());
+    for item in raw.override_ {
+        let key = (item.provider.clone(), item.model.clone());
+        if seen.contains_key(&key) {
+            warn!(provider = %item.provider, model = %item.model, "duplicate params override ignored");
+            continue;
+        }
+        if item.context_window == Some(0) {
+            warn!(provider = %item.provider, model = %item.model, "invalid context_window ignored");
+            continue;
+        }
+        if item.context_window.is_none()
+            && item.reasoning.is_none()
+            && item.reasoning_effort.is_none()
+        {
+            warn!(provider = %item.provider, model = %item.model, "empty params override ignored");
+            continue;
+        }
+        seen.insert(key, ());
+        result.push(ModelOverride {
+            provider: item.provider,
+            model: item.model,
+            source: OverrideSource::Params,
+            context_window: item.context_window,
+            reasoning: item.reasoning,
+            reasoning_effort: item.reasoning_effort,
+        });
+    }
+    result
+}
+
+/// 原子写入指令覆盖到 override.toml。
+// 先写临时文件再 rename，失败仅记录日志，不影响会话。
+pub fn save_overrides(profile: Profile, env: &super::Env, overrides: &[ModelOverride]) {
+    let dir = data_dir(profile, env);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        warn!(path = %dir.display(), error = %error, "failed to create data directory");
+        return;
+    }
+    let items: Vec<RawOverride> = overrides
+        .iter()
+        .filter(|item| item.source == OverrideSource::Params)
+        .map(|item| RawOverride {
+            provider: item.provider.clone(),
+            model: item.model.clone(),
+            context_window: item.context_window,
+            reasoning: item.reasoning,
+            reasoning_effort: item.reasoning_effort.clone(),
+        })
+        .collect();
+    let params = RawParams {
+        override_: items,
+    };
+    let text = match toml::to_string(&params) {
+        Ok(text) => text,
+        Err(error) => {
+            warn!(error = %error, "failed to serialize params");
+            return;
+        }
+    };
+    let tmp = dir.join(format!("params.{}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&tmp, text) {
+        warn!(path = %tmp.display(), error = %error, "failed to write params");
+        return;
+    }
+    let target = dir.join(PARAMS_FILE);
+    if let Err(error) = std::fs::rename(&tmp, &target) {
+        warn!(path = %target.display(), error = %error, "failed to commit params");
+    }
+}
+
+/// override.toml 顶层结构。
+#[derive(Debug, Deserialize, Serialize)]
+struct RawParams {
+    #[serde(default, rename = "override")]
+    override_: Vec<RawOverride>,
 }
 
 /// 解析 KEY=VALUE 文本，忽略注释与空行，去掉成对引号。
@@ -201,6 +344,18 @@ struct RawConfig {
     tools: Option<RawTools>,
     #[serde(default)]
     provider: BTreeMap<String, RawProvider>,
+    #[serde(default, rename = "override")]
+    override_: Vec<RawOverride>,
+}
+
+/// config.toml 与 override.toml 共用的 override 原始结构。
+#[derive(Debug, Deserialize, Serialize)]
+struct RawOverride {
+    provider: String,
+    model: String,
+    context_window: Option<u32>,
+    reasoning: Option<bool>,
+    reasoning_effort: Option<String>,
 }
 
 /// 兼容旧的顶层 `default = "provider"` 与新的 `[default]` 表。
@@ -717,4 +872,199 @@ reasoning_effort = "low"
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn context_window_zero_rejected_in_default_and_model() {
+        let root = temp_dir("zero-context-window");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let default_zero = "[default]\ncontext_window = 0\n";
+        fs::write(dir.join(CONFIG_FILE), default_zero).unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::InvalidContextWindow)
+        ));
+
+        let model_zero = r#"
+[provider.p]
+name = "p"
+base_url = "http://x"
+api_key_env = "K"
+
+[[provider.p.models]]
+id = "m"
+context_window = 0
+"#;
+        fs::write(dir.join(CONFIG_FILE), model_zero).unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::InvalidContextWindow)
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_override_parsed_with_config_source() {
+        let root = temp_dir("config-override");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!(r#"
+{MULTI}
+
+[[override]]
+provider = "local"
+model = "qwen"
+context_window = 200000
+reasoning = false
+reasoning_effort = "low"
+"#);
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.overrides.len(), 1);
+        let item = &config.overrides[0];
+        assert_eq!(item.provider, "local");
+        assert_eq!(item.model, "qwen");
+        assert_eq!(item.source, OverrideSource::Config);
+        assert_eq!(item.context_window, Some(200000));
+        assert_eq!(item.reasoning, Some(false));
+        assert_eq!(item.reasoning_effort.as_deref(), Some("low"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_override_rejects_duplicate_and_missing_provider() {
+        let root = temp_dir("override-invalid");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let duplicate = format!(r#"
+{MULTI}
+
+[[override]]
+provider = "local"
+model = "qwen"
+context_window = 1
+
+[[override]]
+provider = "local"
+model = "qwen"
+reasoning = true
+"#);
+        fs::write(dir.join(CONFIG_FILE), duplicate).unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::DuplicateOverride(_, _))
+        ));
+
+        let missing = format!(r#"
+{MULTI}
+
+[[override]]
+provider = "absent"
+model = "m"
+reasoning = true
+"#);
+        fs::write(dir.join(CONFIG_FILE), missing).unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::OverrideProviderNotFound(_))
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn params_overrides_roundtrip_and_tolerate_invalid() {
+        let root = temp_dir("params-overrides");
+        let env = dev_env(&root);
+        let cmd = ModelOverride {
+            provider: "p".to_owned(),
+            model: "m".to_owned(),
+            source: OverrideSource::Params,
+            context_window: Some(200000),
+            reasoning: Some(true),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        save_overrides(Profile::Dev, &env, std::slice::from_ref(&cmd));
+        let loaded = load_overrides(Profile::Dev, &env);
+        assert_eq!(loaded, vec![cmd]);
+        assert_eq!(loaded[0].source, OverrideSource::Params);
+
+        let dir = data_dir(Profile::Dev, &env);
+        let invalid = r#"
+[[override]]
+provider = "p"
+model = "m"
+context_window = 0
+
+[[override]]
+provider = "p2"
+model = "m2"
+"#;
+        fs::write(dir.join(PARAMS_FILE), invalid).unwrap();
+        assert!(
+            load_overrides(Profile::Dev, &env).is_empty(),
+            "invalid fields and empty entries must be ignored"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_overrides_keep_both_layers_without_dedup() {
+        let config = ModelOverride {
+            provider: "p".to_owned(),
+            model: "m".to_owned(),
+            source: OverrideSource::Config,
+            context_window: Some(100000),
+            reasoning: None,
+            reasoning_effort: None,
+        };
+        let cmd = ModelOverride {
+            provider: "p".to_owned(),
+            model: "m".to_owned(),
+            source: OverrideSource::Params,
+            context_window: None,
+            reasoning: Some(false),
+            reasoning_effort: Some(String::new()),
+        };
+        let merged = crate::effective_overrides(&[config], &[cmd]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].source, OverrideSource::Config);
+        assert_eq!(merged[1].source, OverrideSource::Params);
+    }
+
+    #[test]
+    fn apply_overrides_rebuilds_and_clears_effort() {
+        let base = ModelEntry {
+            id: "m".to_owned(),
+            context_window: 128000,
+            reasoning: true,
+            reasoning_effort: Some("low".to_owned()),
+        };
+        let cmd = ModelOverride {
+            provider: "p".to_owned(),
+            model: "m".to_owned(),
+            source: OverrideSource::Params,
+            context_window: Some(200000),
+            reasoning: Some(false),
+            reasoning_effort: Some(String::new()),
+        };
+        let mut model = base.clone();
+        crate::apply_overrides(&[cmd], "p", &mut model);
+        assert_eq!(model.context_window, 200000);
+        assert!(!model.reasoning);
+        assert_eq!(model.reasoning_effort, None);
+
+        let mut rebuilt = base;
+        crate::apply_overrides(&[], "p", &mut rebuilt);
+        assert_eq!(rebuilt, model_after_empty_overrides());
+    }
+
+    fn model_after_empty_overrides() -> ModelEntry {
+        ModelEntry {
+            id: "m".to_owned(),
+            context_window: 128000,
+            reasoning: true,
+            reasoning_effort: Some("low".to_owned()),
+        }
+    }
+
 }

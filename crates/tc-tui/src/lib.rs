@@ -96,6 +96,50 @@ pub enum ResumeUi {
     },
 }
 
+/// 参数弹窗中的可编辑项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuneFieldKind {
+    /// 上下文窗口。
+    ContextWindow,
+    /// 是否开启思考。
+    Reasoning,
+    /// 思考等级。
+    ReasoningEffort,
+    /// 清除指令覆盖。
+    Reset,
+}
+
+/// 参数弹窗中一行字段的展示信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuneFieldInfo {
+    /// 字段类别。
+    pub kind: TuneFieldKind,
+    /// 展示名称。
+    pub label: String,
+    /// 当前生效值。
+    pub value: String,
+    /// 来源标签：cmd / cfg / inherited。
+    pub source: String,
+}
+
+/// 产品层发给 TUI 的参数弹窗消息。
+pub enum TuneUi {
+    /// 打开弹窗，携带当前模型与字段快照。
+    Open {
+        /// 当前模型标识。
+        model: String,
+        /// 字段列表。
+        fields: Vec<TuneFieldInfo>,
+    },
+    /// 刷新字段与来源。
+    Update {
+        /// 当前模型标识。
+        model: String,
+        /// 字段列表。
+        fields: Vec<TuneFieldInfo>,
+    },
+}
+
 /// 产品层发给 TUI 的会话切换消息。
 pub enum SessionUi {
     /// 清空 transcript、显示欢迎语并追加工具清单与配置引导。

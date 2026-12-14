@@ -1,8 +1,9 @@
 //! 模型目录快照、候选选择与运行时切换。
 
 use tc_ai::{DiscoveredModel, Model, OpenAiProvider};
-use tc_config::{self, Config, DefaultConfig, Env, ProviderEntry};
+use tc_config::{self, Config, DefaultConfig, Env, ModelOverride, ProviderEntry};
 use tc_core::AgentEvent;
+use crate::tune::apply_all_overrides;
 use tc_tui::{ModelChoiceInfo, ModelUi};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -28,6 +29,14 @@ fn discovered_choice(
     } else {
         defaults.reasoning.unwrap_or(item.reasoning)
     };
+    let model = tc_config::ModelEntry {
+        id: item.id,
+        context_window,
+        reasoning,
+        reasoning_effort: item
+            .reasoning_effort
+            .or_else(|| defaults.reasoning_effort.clone()),
+    };
     tc_config::ModelChoice {
         provider: id.to_owned(),
         provider_name: entry.name.clone(),
@@ -35,16 +44,10 @@ fn discovered_choice(
         base_url: entry.base_url.clone(),
         timeout: entry.timeout,
         api_key,
-        default: entry.default_model.as_deref() == Some(item.id.as_str())
-            || defaults.model.as_deref() == Some(item.id.as_str()),
-        model: tc_config::ModelEntry {
-            id: item.id,
-            context_window,
-            reasoning,
-            reasoning_effort: item
-                .reasoning_effort
-                .or_else(|| defaults.reasoning_effort.clone()),
-        },
+        default: entry.default_model.as_deref() == Some(model.id.as_str())
+            || defaults.model.as_deref() == Some(model.id.as_str()),
+        base_model: model.clone(),
+        model,
     }
 }
 
@@ -300,6 +303,7 @@ pub(crate) async fn apply_model_command(
     config: &Config,
     env: &Env,
     choices: &mut Vec<tc_config::ModelChoice>,
+    overrides: &[ModelOverride],
     provider: &mut OpenAiProvider,
     model: &mut Model,
     model_ui_tx: &mpsc::UnboundedSender<ModelUi>,
@@ -314,7 +318,10 @@ pub(crate) async fn apply_model_command(
         tc_config::find_model_choice(choices, arg).ok().cloned()
     };
     let report = if arg.is_empty() || cached.is_none() {
-        Some(refresh_catalog(config, env, choices, None).await)
+        let report = refresh_catalog(config, env, choices, None).await;
+        // 重新发现的模型是纯 base，补应用覆盖后再供选择与切换。
+        apply_all_overrides(choices, overrides);
+        Some(report)
     } else {
         None
     };
@@ -428,6 +435,7 @@ mod tests {
             session: tc_config::SessionConfig::default(),
             display: tc_config::DisplayConfig::default(),
             tools: tc_config::ToolsConfig::default(),
+            overrides: Vec::new(),
             providers,
         }
     }
@@ -481,6 +489,12 @@ mod tests {
             timeout: 30,
             api_key: api_key.map(str::to_owned),
             default: false,
+            base_model: tc_config::ModelEntry {
+                id: model.to_owned(),
+                context_window: 8192,
+                reasoning: false,
+                reasoning_effort: None,
+            },
             model: tc_config::ModelEntry {
                 id: model.to_owned(),
                 context_window: 8192,
@@ -580,6 +594,8 @@ mod tests {
         assert_eq!(choice.model.context_window, 4096);
         assert!(!choice.model.reasoning);
         assert_eq!(choice.model.reasoning_effort.as_deref(), Some("low"));
+        // 发现路径只产纯 base，覆盖由 apply_all_overrides 统一应用。
+        assert_eq!(choice.model, choice.base_model);
     }
 
     #[test]
@@ -620,6 +636,7 @@ mod tests {
             session: tc_config::SessionConfig::default(),
             display: tc_config::DisplayConfig::default(),
             tools: tc_config::ToolsConfig::default(),
+            overrides: Vec::new(),
             providers: std::collections::BTreeMap::new(),
         };
         let env = tc_config::Env::default();
@@ -630,6 +647,7 @@ mod tests {
                 &config,
                 &env,
                 &mut choices,
+                &[],
                 &mut provider,
                 &mut model,
                 &model_ui_tx,
@@ -659,6 +677,7 @@ mod tests {
                 &config,
                 &env,
                 &mut choices,
+                &[],
                 &mut provider,
                 &mut model,
                 &model_ui_tx,
@@ -693,6 +712,7 @@ mod tests {
                 &config,
                 &env,
                 &mut choices,
+                &[],
                 &mut provider,
                 &mut model,
                 &model_ui_tx,

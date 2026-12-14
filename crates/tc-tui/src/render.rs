@@ -125,9 +125,83 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
     if view.model_selector.is_some() {
         draw_model_selector(frame, view);
     }
+    if view.tune_selector.is_some() {
+        draw_tune_selector(frame, view);
+    }
     if let Some(area) = resume_area {
         draw_resume_list(frame, view, area);
     }
+}
+
+/// 绘制覆盖式参数弹窗，样式与模型选择器一致。
+fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState) {
+    let Some(selector) = view.tune_selector.as_mut() else {
+        return;
+    };
+    let area = frame.area();
+    let width = area.width.saturating_sub(6).clamp(28, 72);
+    let height = area.height.saturating_sub(4).clamp(10, 16).min(area.height).max(1);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let title = format!(" Tune · {} ", selector.model);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(title)
+            .border_style(Style::default().fg(FOCUS_BORDER)),
+        rect,
+    );
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    let lines: Vec<Line> = selector
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let active = index == selector.selected;
+            let marker = if active { "> " } else { "  " };
+            let editing = selector.editing == Some(field.kind);
+            let value = if editing {
+                format!("{}_ (was {})", selector.buffer, field.value)
+            } else {
+                field.value.clone()
+            };
+            let text = if field.kind == crate::TuneFieldKind::Reset {
+                format!("{marker}{}", field.label)
+            } else {
+                format!(
+                    "{marker}{:<18}{:<24}({})",
+                    field.label, value, field.source
+                )
+            };
+            let style = if active {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+    // 按键提示固定在弹窗最下方，与字段区分离。
+    let dock = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    frame.render_widget(Paragraph::new(lines), dock[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "  up/down select · Enter edit/toggle · Esc close",
+            Style::default().fg(Color::DarkGray),
+        ))),
+        dock[1],
+    );
 }
 
 /// 绘制覆盖式模型选择器，样式与会话抽屉一致。
@@ -1862,4 +1936,50 @@ mod tests {
             .any(|y| (0..buffer.area.width).any(|x| buffer[(x, y)].fg == Color::Rgb(255, 165, 0)));
         assert!(orange, "status lines should use orange");
     }
+
+    #[test]
+    fn tune_hint_renders_at_popup_bottom() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        use crate::{TuneFieldInfo, TuneFieldKind, TuneUi};
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut view = ViewState::new("/work", true);
+        let field = |kind: TuneFieldKind, label: &str, value: &str| TuneFieldInfo {
+            kind,
+            label: label.to_owned(),
+            value: value.to_owned(),
+            source: "inherited".to_owned(),
+        };
+        view.apply_tune_ui(TuneUi::Open {
+            model: "p/m".to_owned(),
+            fields: vec![
+                field(TuneFieldKind::ContextWindow, "context_window", "128000"),
+                field(TuneFieldKind::Reasoning, "reasoning", "true"),
+                field(TuneFieldKind::ReasoningEffort, "reasoning_effort", "(inherit)"),
+                TuneFieldInfo {
+                    kind: TuneFieldKind::Reset,
+                    label: "reset to defaults".to_owned(),
+                    value: String::new(),
+                    source: String::new(),
+                },
+            ],
+        });
+        terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let hint_rows: Vec<u16> = (0..buffer.area.height)
+            .filter(|&y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.contains("up/down select")
+            })
+            .collect();
+        assert_eq!(hint_rows.len(), 1, "hint should occupy one row");
+        let bottom = (0..buffer.area.height)
+            .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "╰"))
+            .expect("popup bottom border");
+        assert_eq!(hint_rows[0], bottom - 1, "hint must sit on last inner row");
+    }
+
 }

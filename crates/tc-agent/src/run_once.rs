@@ -7,7 +7,7 @@ use crate::compact;
 use crate::context::{self, DEFAULT_RESERVE_TOKENS};
 use crate::session::{Session, SessionManager};
 use tc_ai::{Model, OpenAiProvider, Provider};
-use tc_config::{self, Config, Env, Profile};
+use tc_config::{self, Config, Env, ModelOverride, Profile};
 use tc_core::{
     AgentEvent, AgentMessage, AgentOptions, ExtensionRegistry, run_agent_with_extensions,
 };
@@ -21,6 +21,7 @@ use crate::app::{build_transform, find_previous_summary, handle_command, load_se
 use crate::{RunMode, RunOptions};
 
 /// 运行一次非交互会话：读入提示词、启动 agent、输出结果并保存会话。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_once(
     env: &Env,
     config: &Config,
@@ -29,6 +30,7 @@ pub(crate) async fn run_once(
     extensions: Arc<ExtensionRegistry>,
     options: RunOptions,
     choices: &mut Vec<tc_config::ModelChoice>,
+    overrides: &[ModelOverride],
 ) -> Result<(), Box<dyn Error>> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let prompt = match options.prompt {
@@ -41,7 +43,8 @@ pub(crate) async fn run_once(
     eprintln!("[provider] {} ({})", model.provider, model.id);
 
     if let Some(command) = prompt.strip_prefix('/') {
-        return handle_command(command.trim(), config, env, provider, model, choices).await;
+        return handle_command(command.trim(), config, env, provider, model, choices, overrides)
+            .await;
     }
 
     let mut manager = SessionManager::new(Profile::current(), env);

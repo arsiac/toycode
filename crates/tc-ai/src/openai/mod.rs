@@ -144,8 +144,9 @@ fn parse_discovered_model(item: &Value) -> Option<DiscoveredModel> {
         })
         .and_then(Value::as_u64);
     let context_window_provided = context_window_raw.is_some();
+    // 越界的上下文值忽略，回落到默认窗口，避免 u64 截断回绕。
     let context_window = context_window_raw
-        .map(|value| value as u32)
+        .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(DEFAULT_CONTEXT_WINDOW);
 
     let reasoning = item.get("reasoning");

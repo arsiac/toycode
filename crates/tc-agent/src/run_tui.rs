@@ -12,7 +12,9 @@ use tc_config::{self, Config, Env, Profile};
 use tc_core::{
     AgentEvent, AgentMessage, AgentOptions, ExtensionRegistry, run_agent_with_extensions,
 };
-use tc_tui::{FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, UiInput, run_tui};
+use tc_tui::{
+    FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneUi, UiInput, run_tui,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -24,6 +26,8 @@ use crate::app::{
 use crate::compact;
 use crate::model::{apply_model_command, model_arg, select_model_runtime};
 use crate::run_once::finish_session;
+use crate::tune::{TuneState, commit, field_infos, tune_arg, tune_set_arg};
+use tc_config::ModelOverride;
 
 /// TUI 模式的运行参数。
 pub(crate) struct TuiRun<'a> {
@@ -37,6 +41,10 @@ pub(crate) struct TuiRun<'a> {
     pub(crate) initial_prompt: Option<String>,
     /// 启动期配置诊断，进入欢迎区展示。
     pub(crate) setup_notice: Option<String>,
+    /// 指令覆盖的运行时状态。
+    pub(crate) tune_state: TuneState,
+    /// 当前生效的覆盖切片。
+    pub(crate) overrides: Vec<ModelOverride>,
 }
 
 /// 为 provider 错误追加认证排查提示。
@@ -65,6 +73,8 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         continue_session,
         initial_prompt,
         setup_notice,
+        mut tune_state,
+        mut overrides,
     } = run;
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<UiInput>();
@@ -76,6 +86,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
     let (model_ui_tx, model_ui_rx) = mpsc::unbounded_channel::<ModelUi>();
     let (session_ui_tx, session_ui_rx) = mpsc::unbounded_channel::<SessionUi>();
     let (resume_ui_tx, resume_ui_rx) = mpsc::unbounded_channel::<ResumeUi>();
+    let (tune_ui_tx, tune_ui_rx) = mpsc::unbounded_channel::<TuneUi>();
     let (run_state_tx, run_state_rx) = mpsc::unbounded_channel::<bool>();
     let (hint_tx, hint_rx) = mpsc::unbounded_channel::<String>();
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<String>>();
@@ -98,6 +109,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         model_ui_rx,
         session_ui_rx,
         resume_ui_rx,
+        tune_ui_rx,
         run_state_rx,
         hint_rx,
         queue_rx,
@@ -157,6 +169,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                             config,
                             env,
                             choices,
+                            &overrides,
                             &mut provider,
                             &mut model,
                             &model_ui_tx,
@@ -180,6 +193,39 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                         );
                         if let Some(selection) = switched {
                             tc_config::save_selection(Profile::current(), env, &selection);
+                        }
+                    } else if let Some(arg) = tune_arg(&command) {
+                        // 空参数打开弹窗；内部命令提交参数变更。
+                        if arg.is_empty() {
+                            let _ = tune_ui_tx.send(TuneUi::Open {
+                                model: format!("{}/{}", model.provider, model.id),
+                                fields: field_infos(&model, &config.overrides, tune_state.overrides()),
+                            });
+                        } else {
+                            let result = apply_tune_internal(
+                                arg,
+                                config,
+                                env,
+                                &mut tune_state,
+                                &mut overrides,
+                                choices,
+                                &mut model,
+                                &tune_ui_tx,
+                                &events_tx,
+                            );
+                            if let Err(error) = result {
+                                let _ = notice_tx.send(error);
+                            }
+                            let tokens = context::estimate_tokens(&session.context());
+                            let _ = info_tx.send(FooterInfo {
+                                context_window: model.context_window as u64,
+                                context_tokens: tokens,
+                                provider: model.provider.clone(),
+                                model: model.id.clone(),
+                                reasoning: model.reasoning,
+                                reasoning_effort: model.reasoning_effort.clone(),
+                                branch: branch.clone(),
+                            });
                         }
                     } else if command == "resume" {
                         let (sessions, paths, status) = collect_resume_sessions(&manager);
@@ -412,6 +458,10 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                                     let _ = hint_tx.send(
                                         "Command unavailable while running: /resume".to_owned(),
                                     );
+                                } else if tune_arg(other).is_some() {
+                                    let _ = hint_tx.send(
+                                        "Command unavailable while running: /tune".to_owned(),
+                                    );
                                 } else if other == "compact" {
                                     if compact_running {
                                         let _ =
@@ -532,6 +582,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                 config,
                 env,
                 choices,
+                &overrides,
                 &mut provider,
                 &mut model,
                 &model_ui_tx,
@@ -608,6 +659,7 @@ pub(crate) async fn run_tui_notice(
     let (model_ui_tx, model_ui_rx) = mpsc::unbounded_channel::<ModelUi>();
     let (session_ui_tx, session_ui_rx) = mpsc::unbounded_channel::<SessionUi>();
     let (resume_ui_tx, resume_ui_rx) = mpsc::unbounded_channel::<ResumeUi>();
+    let (tune_ui_tx, tune_ui_rx) = mpsc::unbounded_channel::<TuneUi>();
     let (run_state_tx, run_state_rx) = mpsc::unbounded_channel::<bool>();
     let (hint_tx, hint_rx) = mpsc::unbounded_channel::<String>();
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<String>>();
@@ -633,6 +685,7 @@ pub(crate) async fn run_tui_notice(
         model_info_tx,
         model_ui_tx,
         resume_ui_tx,
+        tune_ui_tx,
         run_state_tx,
         queue_tx,
     ));
@@ -648,6 +701,7 @@ pub(crate) async fn run_tui_notice(
         model_ui_rx,
         session_ui_rx,
         resume_ui_rx,
+        tune_ui_rx,
         run_state_rx,
         hint_rx,
         queue_rx,
@@ -827,6 +881,52 @@ fn resume_select(
         .ok_or_else(|| format!("unknown session: {id}"))?;
     manager.save(session)?;
     Ok(manager.open(path)?)
+}
+
+/// 处理弹窗发出的 tune 内部命令并统一提交。
+#[allow(clippy::too_many_arguments)]
+fn apply_tune_internal(
+    arg: &str,
+    config: &Config,
+    env: &Env,
+    state: &mut TuneState,
+    overrides: &mut Vec<ModelOverride>,
+    choices: &mut [tc_config::ModelChoice],
+    model: &mut Model,
+    tune_ui_tx: &mpsc::UnboundedSender<TuneUi>,
+    events_tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Result<(), String> {
+    let (provider, model_id) = (model.provider.clone(), model.id.clone());
+    match arg {
+        "tune-toggle" => {
+            state.toggle(&provider, &model_id, model.reasoning);
+        }
+        "tune-reset" => {
+            state.reset(&provider, &model_id);
+        }
+        "tune-clear-effort" => {
+            state.clear_effort(&provider, &model_id);
+        }
+        other if other.starts_with("tune-set ") => {
+            let (key, value) = tune_set_arg(other).ok_or("invalid tune-set command")?;
+            state.set(&provider, &model_id, &key, &value)?;
+        }
+        other => {
+            crate::tune::apply_text_command(other, &provider, &model_id, state)?;
+        }
+    }
+    commit(
+        config,
+        env,
+        Profile::current(),
+        state,
+        overrides,
+        choices,
+        model,
+        tune_ui_tx,
+        events_tx,
+    );
+    Ok(())
 }
 
 /// 处理会话相关的斜杠命令，返回是否已消费。

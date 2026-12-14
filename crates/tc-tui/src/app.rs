@@ -21,6 +21,8 @@ use crate::FooterInfo;
 use crate::ModelUi;
 use crate::ResumeUi;
 use crate::SessionUi;
+use crate::TuneFieldKind;
+use crate::TuneUi;
 use crate::UiInput;
 use crate::clipboard;
 use crate::render;
@@ -40,6 +42,7 @@ pub async fn run_tui(
     mut model_ui: mpsc::UnboundedReceiver<ModelUi>,
     mut session_ui: mpsc::UnboundedReceiver<SessionUi>,
     mut resume_ui: mpsc::UnboundedReceiver<ResumeUi>,
+    mut tune_ui: mpsc::UnboundedReceiver<TuneUi>,
     mut run_state: mpsc::UnboundedReceiver<bool>,
     mut hints: mpsc::UnboundedReceiver<String>,
     mut queued: mpsc::UnboundedReceiver<Vec<String>>,
@@ -82,6 +85,7 @@ pub async fn run_tui(
             Some(text) = user_messages.recv() => view.push_user(text),
             Some(ui) = session_ui.recv() => view.apply_session_ui(ui),
             Some(ui) = resume_ui.recv() => view.apply_resume_ui(ui),
+            Some(ui) = tune_ui.recv() => view.apply_tune_ui(ui),
             Some(info) = footer_info.recv() => view.footer = info,
             Some(text) = model_info.recv() => view.push_info(text),
             Some(message) = model_ui.recv() => view.apply_model_ui(message),
@@ -161,7 +165,10 @@ fn handle_mouse(
             return;
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if view.resume_selector.is_none() && view.model_selector.is_none() {
+            if view.resume_selector.is_none()
+                && view.model_selector.is_none()
+                && view.tune_selector.is_none()
+            {
                 view.begin_selection(mouse.column, mouse.row);
             }
         }
@@ -263,6 +270,10 @@ fn handle_key(
     view: &mut ViewState,
     input: &mpsc::UnboundedSender<UiInput>,
 ) -> io::Result<bool> {
+    if view.tune_selector.is_some() {
+        handle_tune_selector_key(key, view, input);
+        return Ok(false);
+    }
     if view.resume_selector.is_some() {
         handle_resume_selector_key(key, view, input);
         return Ok(false);
@@ -379,6 +390,94 @@ fn handle_key(
     view.textarea.input(key);
     view.update_completion();
     Ok(false)
+}
+
+/// 参数弹窗打开时的按键接管。
+// 布尔项 Enter 直接切换，其余 Enter 进入编辑态，Esc 取消或关闭。
+fn handle_tune_selector_key(
+    key: KeyEvent,
+    view: &mut ViewState,
+    input: &mpsc::UnboundedSender<UiInput>,
+) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let mut close = false;
+    let mut command = None;
+    let Some(selector) = view.tune_selector.as_mut() else {
+        return;
+    };
+    if selector.editing.is_some() {
+        match key.code {
+            KeyCode::Esc => {
+                selector.editing = None;
+                selector.buffer.clear();
+            }
+            KeyCode::Enter => {
+                let buffer = selector.buffer.clone();
+                let kind = selector.editing.take().expect("editing field exists");
+                selector.buffer.clear();
+                command = tune_edit_command(kind, &buffer);
+            }
+            KeyCode::Backspace => {
+                selector.buffer.pop();
+            }
+            KeyCode::Char(c) if !control => selector.buffer.push(c),
+            _ => {}
+        }
+    } else {
+        match key.code {
+            KeyCode::Esc => close = true,
+            KeyCode::Char('c' | 'd') if control => close = true,
+            KeyCode::Up => selector.selected = selector.selected.saturating_sub(1),
+            KeyCode::Down => {
+                if selector.selected + 1 < selector.fields.len() {
+                    selector.selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                let selected = selector
+                    .selected_field()
+                    .map(|field| (field.kind, field.value.clone()));
+                if let Some((kind, value)) = selected {
+                    command = tune_enter_command(kind, &value);
+                    if kind == TuneFieldKind::ContextWindow
+                        || kind == TuneFieldKind::ReasoningEffort
+                    {
+                        // 清空缓冲便于直接输入新值；空串提交即清除该项覆盖。
+                        selector.editing = Some(kind);
+                        selector.buffer.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(command) = command {
+        let _ = input.send(UiInput::Command(command));
+    }
+    if close {
+        view.close_tune_selector();
+    }
+}
+
+/// 编辑态提交时生成内部命令。
+fn tune_edit_command(kind: TuneFieldKind, buffer: &str) -> Option<String> {
+    let key = match kind {
+        TuneFieldKind::ContextWindow => "context_window",
+        TuneFieldKind::ReasoningEffort => "reasoning_effort",
+        _ => return None,
+    };
+    Some(format!("tune-set {key}={buffer}"))
+}
+
+/// 非编辑态 Enter 时生成内部命令。
+// 布尔项切换、重置项直接提交；文本项返回 None 仅进入编辑态。
+fn tune_enter_command(kind: TuneFieldKind, value: &str) -> Option<String> {
+    match kind {
+        TuneFieldKind::Reasoning => Some("tune-toggle".to_owned()),
+        TuneFieldKind::Reset => Some("tune-reset".to_owned()),
+        TuneFieldKind::ReasoningEffort if value == "(inherit)" => None,
+        _ => None,
+    }
 }
 
 /// 选择器打开时的按键接管：返回是否消费该按键。
@@ -903,4 +1002,121 @@ mod tests {
         .unwrap();
         assert_eq!(view.input_text(), "a\n\n");
     }
+
+    fn tune_fields() -> Vec<crate::TuneFieldInfo> {
+        use crate::TuneFieldKind;
+        vec![
+            crate::TuneFieldInfo {
+                kind: TuneFieldKind::ContextWindow,
+                label: "context_window".to_owned(),
+                value: "128000".to_owned(),
+                source: "inherited".to_owned(),
+            },
+            crate::TuneFieldInfo {
+                kind: TuneFieldKind::Reasoning,
+                label: "reasoning".to_owned(),
+                value: "true".to_owned(),
+                source: "inherited".to_owned(),
+            },
+            crate::TuneFieldInfo {
+                kind: TuneFieldKind::ReasoningEffort,
+                label: "reasoning_effort".to_owned(),
+                value: "(inherit)".to_owned(),
+                source: "inherited".to_owned(),
+            },
+            crate::TuneFieldInfo {
+                kind: TuneFieldKind::Reset,
+                label: "reset to defaults".to_owned(),
+                value: String::new(),
+                source: String::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn tune_selector_navigates_and_toggles_boolean() {
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        let mut view = ViewState::new("/work", true);
+        view.apply_tune_ui(TuneUi::Open {
+            model: "p/m".to_owned(),
+            fields: tune_fields(),
+        });
+        assert!(view.tune_selector.is_some());
+
+        handle_key(KeyEvent::from(KeyCode::Down), &mut view, &input_tx).unwrap();
+        assert_eq!(view.tune_selector.as_ref().unwrap().selected, 1);
+        handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+        assert!(matches!(
+            input_rx.try_recv().unwrap(),
+            UiInput::Command(command) if command == "tune-toggle"
+        ));
+
+        handle_key(KeyEvent::from(KeyCode::Down), &mut view, &input_tx).unwrap();
+        handle_key(KeyEvent::from(KeyCode::Down), &mut view, &input_tx).unwrap();
+        handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+        assert!(matches!(
+            input_rx.try_recv().unwrap(),
+            UiInput::Command(command) if command == "tune-reset"
+        ));
+    }
+
+    #[test]
+    fn tune_selector_edits_numeric_field() {
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        let mut view = ViewState::new("/work", true);
+        view.apply_tune_ui(TuneUi::Open {
+            model: "p/m".to_owned(),
+            fields: tune_fields(),
+        });
+        handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+        assert_eq!(
+            view.tune_selector.as_ref().unwrap().editing,
+            Some(TuneFieldKind::ContextWindow)
+        );
+        for ch in "200000".chars() {
+            handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut view, &input_tx).unwrap();
+        }
+        handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+        assert!(matches!(
+            input_rx.try_recv().unwrap(),
+            UiInput::Command(command) if command == "tune-set context_window=200000"
+        ));
+        assert_eq!(view.tune_selector.as_ref().unwrap().editing, None);
+    }
+
+    #[test]
+    fn tune_selector_esc_cancels_edit_then_closes() {
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let mut view = ViewState::new("/work", true);
+        view.apply_tune_ui(TuneUi::Open {
+            model: "p/m".to_owned(),
+            fields: tune_fields(),
+        });
+        handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+        handle_key(KeyEvent::from(KeyCode::Char('9')), &mut view, &input_tx).unwrap();
+        handle_key(KeyEvent::from(KeyCode::Esc), &mut view, &input_tx).unwrap();
+        assert_eq!(view.tune_selector.as_ref().unwrap().editing, None);
+        handle_key(KeyEvent::from(KeyCode::Esc), &mut view, &input_tx).unwrap();
+        assert!(view.tune_selector.is_none());
+    }
+
+    #[test]
+    fn tune_selector_update_refreshes_fields() {
+        let mut view = ViewState::new("/work", true);
+        view.apply_tune_ui(TuneUi::Open {
+            model: "p/m".to_owned(),
+            fields: tune_fields(),
+        });
+        let mut fields = tune_fields();
+        fields[0].value = "200000".to_owned();
+        fields[0].source = "cmd".to_owned();
+        view.apply_tune_ui(TuneUi::Update {
+            model: "p/m".to_owned(),
+            fields,
+        });
+        let selector = view.tune_selector.as_ref().unwrap();
+        assert_eq!(selector.fields[0].value, "200000");
+        assert_eq!(selector.fields[0].source, "cmd");
+    }
+
 }

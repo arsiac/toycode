@@ -13,6 +13,7 @@ pub mod run_tui;
 pub mod session;
 pub mod skills;
 pub mod tools;
+pub mod tune;
 
 pub use app::run;
 
