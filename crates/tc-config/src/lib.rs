@@ -39,6 +39,7 @@ thinking = true
 # base_url = "https://api.example.com/v1"
 # api_key_env = "MY_API_KEY"
 # env_file = ".env"
+# max_retries = 2
 #
 # [[provider.myapi.models]]
 # id = "gpt-4o-mini"
@@ -54,6 +55,10 @@ pub const DEFAULT_SESSION_KEEP_DAYS: usize = 7;
 pub const DEFAULT_SHOW_THINKING: bool = true;
 /// 默认请求超时秒数。
 pub const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 300;
+/// provider 请求失败后的最大重试次数，0 表示关闭重试。
+pub const DEFAULT_MAX_RETRIES: u32 = 2;
+/// 重试次数配置上界，防止误设超大值导致事实上的无限重试。
+pub const MAX_RETRIES_LIMIT: u32 = 10;
 /// 模型默认上下文窗口。
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 /// 模型默认最大输出 token 数。
@@ -180,6 +185,8 @@ pub struct ProviderEntry {
     pub env_file: Option<PathBuf>,
     /// 请求超时秒数。
     pub timeout: u64,
+    /// 请求失败后的最大重试次数。
+    pub max_retries: u32,
 }
 
 /// 已解析出 API Key 的 provider 配置。
@@ -199,6 +206,8 @@ pub struct ResolvedProvider {
     pub models: Vec<ModelEntry>,
     /// 请求超时秒数。
     pub timeout: u64,
+    /// 请求失败后的最大重试次数。
+    pub max_retries: u32,
     /// 解析出的 API Key。
     pub api_key: String,
 }
@@ -232,6 +241,8 @@ pub struct ModelChoice {
     pub base_url: String,
     /// 请求超时秒数。
     pub timeout: u64,
+    /// 请求失败后的最大重试次数。
+    pub max_retries: u32,
     /// 解析出的 API Key，缺失时无法切换到该模型。
     pub api_key: Option<String>,
     /// 是否为 provider 配置的默认模型。
@@ -579,6 +590,7 @@ impl Config {
             default_model: entry.default_model.clone(),
             models: entry.models.clone(),
             timeout: entry.timeout,
+            max_retries: entry.max_retries,
             api_key,
         })
     }
@@ -598,6 +610,7 @@ impl Config {
                     kind: entry.kind.clone(),
                     base_url: entry.base_url.clone(),
                     timeout: entry.timeout,
+                    max_retries: entry.max_retries,
                     api_key: api_key.clone(),
                     default: entry.default_model.as_deref() == Some(model.id.as_str())
                         || self.defaults.model.as_deref() == Some(model.id.as_str()),
@@ -682,6 +695,7 @@ mod api_key_tests {
             api_key_env: "TOYCODE_TEST_KEY".to_owned(),
             env_file,
             timeout: 30,
+            max_retries: 2,
         }
     }
 

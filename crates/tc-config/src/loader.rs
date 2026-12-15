@@ -10,10 +10,10 @@ use tracing::warn;
 use super::paths::{config_dirs, config_file_path, data_dir, resolve_env_file};
 use super::{
     CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS,
-    DEFAULT_LOG_LEVEL, DEFAULT_MAX_TOKENS, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING,
-    DEFAULT_SESSION_KEEP_DAYS, DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig,
-    ModelEntry, ModelOverride, OverrideSource, PARAMS_FILE, Profile, ProviderEntry, SessionConfig,
-    ToolsConfig,
+    DEFAULT_LOG_LEVEL, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOKENS, DEFAULT_PROVIDER_TIMEOUT_SECS,
+    DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS, DEFAULT_SHOW_THINKING, DefaultConfig,
+    DisplayConfig, LoggingConfig, MAX_RETRIES_LIMIT, ModelEntry, ModelOverride, OverrideSource,
+    PARAMS_FILE, Profile, ProviderEntry, SessionConfig, ToolsConfig,
 };
 
 /// 在候选目录中查找并加载第一份存在的配置；没有配置时生成默认配置。
@@ -154,6 +154,18 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
                     .or_else(|| defaults.reasoning_effort.clone()),
             });
         }
+        let max_retries = entry.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+        let max_retries = if max_retries > MAX_RETRIES_LIMIT {
+            warn!(
+                provider = %id,
+                configured = max_retries,
+                limit = MAX_RETRIES_LIMIT,
+                "max_retries clamped to limit"
+            );
+            MAX_RETRIES_LIMIT
+        } else {
+            max_retries
+        };
         providers.insert(
             id.clone(),
             ProviderEntry {
@@ -168,6 +180,7 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
                 api_key_env: entry.api_key_env,
                 env_file,
                 timeout: entry.timeout.unwrap_or(DEFAULT_PROVIDER_TIMEOUT_SECS),
+                max_retries,
             },
         );
     }
@@ -438,6 +451,7 @@ struct RawProvider {
     api_key_env: String,
     env_file: Option<String>,
     timeout: Option<u64>,
+    max_retries: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -486,6 +500,34 @@ mod tests {
         fs::write(dir.join(CONFIG_FILE), custom).unwrap();
         let config = load(Profile::Dev, &dev_env(&root)).unwrap();
         assert_eq!(config.providers["p"].timeout, 30);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_max_retries_defaults_override_and_clamp() {
+        let root = temp_dir("max-retries");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.providers["local"].max_retries, DEFAULT_MAX_RETRIES);
+
+        let custom =
+            "[provider.p]\nname = 'p'\nbase_url = 'http://x'\napi_key_env = 'K'\nmax_retries = 4\n";
+        fs::write(dir.join(CONFIG_FILE), custom).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.providers["p"].max_retries, 4);
+
+        let huge = "[provider.p]\nname = 'p'\nbase_url = 'http://x'\napi_key_env = 'K'\nmax_retries = 100\n";
+        fs::write(dir.join(CONFIG_FILE), huge).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.providers["p"].max_retries, MAX_RETRIES_LIMIT);
+
+        let disabled =
+            "[provider.p]\nname = 'p'\nbase_url = 'http://x'\napi_key_env = 'K'\nmax_retries = 0\n";
+        fs::write(dir.join(CONFIG_FILE), disabled).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.providers["p"].max_retries, 0);
         let _ = fs::remove_dir_all(&root);
     }
 

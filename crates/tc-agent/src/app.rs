@@ -537,6 +537,8 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
         kind = %choice.kind,
         model = %choice.model.id,
         context_window = choice.model.context_window,
+        max_tokens = choice.model.max_tokens,
+        max_retries = choice.max_retries,
         reasoning = choice.model.reasoning,
         "provider selected"
     );
@@ -733,6 +735,7 @@ mod tests {
             kind: "openai-completions".to_owned(),
             base_url: "http://localhost".to_owned(),
             timeout: 30,
+            max_retries: 2,
             api_key: Some("key".to_owned()),
             default: false,
             base_model: tc_config::ModelEntry {

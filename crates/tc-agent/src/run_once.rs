@@ -155,6 +155,7 @@ pub(crate) async fn run_once(params: RunOnceParams<'_>) -> Result<(), Box<dyn Er
         provider = %model.provider,
         context_window = model.context_window,
         max_tokens = model.max_output_tokens,
+        max_retries = provider.max_retries(),
         history = before_len,
         instruction_tokens,
         active_tools = ?extensions.active_tool_names(),

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_stream::try_stream;
 use futures::StreamExt;
+use reqwest::header::HeaderMap;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -35,6 +36,11 @@ pub enum OpenAiProtocol {
 
 /// 默认请求超时秒数。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// tc-ai 侧默认重试次数，与 tc-config 的 DEFAULT_MAX_RETRIES 数值相同但独立定义。
+const DEFAULT_MAX_RETRIES: u32 = 2;
+/// 指数退避基线与上限。
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// 动态发现模型时缺省的上下文窗口。
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 /// 单行 SSE 最大缓冲字节数。
@@ -77,6 +83,55 @@ fn should_fallback_to_max_tokens(status: u16, body: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// 一次请求的失败结果：统一错误 + 可选的服务端重试提示。
+struct RetryableError {
+    error: Error,
+    retry_after: Option<Duration>,
+}
+
+/// send_with_retry 的参数集合，避免超过 clippy 的 7 参阈值。
+struct RetryRequest<'a> {
+    client: &'a reqwest::Client,
+    url: &'a str,
+    api_key: &'a str,
+    timeout: Duration,
+    primary: &'a Value,
+    fallback: Option<&'a Value>,
+    model: &'a str,
+    max_retries: u32,
+    cancel: &'a CancellationToken,
+}
+
+/// 仅需重试的瞬时错误；确定性失败与本地超时不重试。
+fn is_retryable(error: &Error) -> bool {
+    match error {
+        Error::Http(source) => !source.is_timeout(),
+        Error::Api { status, .. } => matches!(*status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
+/// 解析 Retry-After 头的整数秒值，其余格式回落指数退避。
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs = value.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+/// 指数退避：base * 2^attempt，封顶 max。
+fn backoff_delay(attempt: u32, base: Duration, max: Duration) -> Duration {
+    base.checked_mul(1u32 << attempt.min(31))
+        .unwrap_or(max)
+        .min(max)
+}
+
+/// 是否为 max_tokens 字段回退场景（复用已有启发式判断）。
+fn is_fallback_error(error: &Error, fallback: Option<&Value>) -> bool {
+    fallback.is_some()
+        && matches!(error, Error::Api { status, body }
+            if should_fallback_to_max_tokens(*status, body))
+}
+
 /// 发送一次请求并做状态码检查。
 async fn send_request(
     client: &reqwest::Client,
@@ -85,7 +140,7 @@ async fn send_request(
     timeout: Duration,
     body: &Value,
     model: &str,
-) -> Result<reqwest::Response> {
+) -> std::result::Result<reqwest::Response, RetryableError> {
     debug!(model = %model, url = %url, "stream request");
     let response = client
         .post(url)
@@ -93,9 +148,14 @@ async fn send_request(
         .json(body)
         .timeout(timeout)
         .send()
-        .await?;
+        .await
+        .map_err(|error| RetryableError {
+            error: Error::Http(error),
+            retry_after: None,
+        })?;
     let status = response.status();
     if !status.is_success() {
+        let retry_after = parse_retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
         warn!(
             model = %model,
@@ -104,13 +164,78 @@ async fn send_request(
             body = %clip_response(&text),
             "provider returned error status"
         );
-        Err(Error::Api {
-            status: status.as_u16(),
-            body: text,
+        Err(RetryableError {
+            error: Error::Api {
+                status: status.as_u16(),
+                body: text,
+            },
+            retry_after,
         })
     } else {
         debug!(model = %model, status = status.as_u16(), "stream response ok");
         Ok(response)
+    }
+}
+
+/// 按回退与重试策略发送请求，返回首个成功响应。
+async fn send_with_retry(params: RetryRequest<'_>) -> Result<reqwest::Response> {
+    let RetryRequest {
+        client,
+        url,
+        api_key,
+        timeout,
+        primary,
+        fallback,
+        model,
+        max_retries,
+        cancel,
+    } = params;
+    let mut body = primary;
+    let mut fell_back = false;
+    let mut retries = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let failure = match send_request(client, url, api_key, timeout, body, model).await {
+            Ok(response) => return Ok(response),
+            Err(failure) => failure,
+        };
+        if !fell_back && is_fallback_error(&failure.error, fallback) {
+            debug!(
+                model = %model,
+                "max_completion_tokens unsupported, retrying with max_tokens"
+            );
+            body = fallback.expect("is_fallback_error checked");
+            fell_back = true;
+            continue; // 回退不消耗重试预算，也不触发退避等待
+        }
+        if retries >= max_retries || !is_retryable(&failure.error) {
+            if let Error::Api { status, body } = &failure.error {
+                debug!(
+                    model = %model,
+                    status = *status,
+                    body = %clip_response(body),
+                    "no retry for provider error"
+                );
+            }
+            return Err(failure.error);
+        }
+        let delay = failure
+            .retry_after
+            .unwrap_or_else(|| backoff_delay(retries, RETRY_BASE_DELAY, RETRY_MAX_DELAY))
+            .min(RETRY_MAX_DELAY);
+        retries += 1;
+        warn!(
+            model = %model,
+            retry = retries,
+            delay_ms = delay.as_millis() as u64,
+            "retrying provider request"
+        );
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 
@@ -122,6 +247,7 @@ pub struct OpenAiProvider {
     client: reqwest::Client,
     timeout_secs: u64,
     protocol: OpenAiProtocol,
+    max_retries: u32,
 }
 
 impl OpenAiProvider {
@@ -161,6 +287,7 @@ impl OpenAiProvider {
             client,
             timeout_secs,
             protocol: OpenAiProtocol::Completions,
+            max_retries: DEFAULT_MAX_RETRIES,
         }
     }
 
@@ -174,6 +301,17 @@ impl OpenAiProvider {
         let mut provider = Self::with_timeout(base_url, api_key, timeout_secs);
         provider.protocol = protocol;
         provider
+    }
+
+    /// 设置请求失败后的最大重试次数，0 表示关闭。
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// 返回请求失败后的最大重试次数。
+    pub fn max_retries(&self) -> u32 {
+        self.max_retries
     }
 
     /// 从 `/v1/models` 发现模型，并解析各家扩展的上下文与推理元数据。
@@ -325,62 +463,26 @@ impl Provider for OpenAiProvider {
             ),
         };
 
+        // CancellationToken 非 Copy：克隆一份给连接阶段，原 token 留给 parse_sse。
+        let retry_cancel = cancel.clone();
+        let max_retries = self.max_retries;
         // 在 async move 块里完成请求和状态码检查：stream() 本身不是 async，
         // 把请求 future 移入流内再 await，可避免 response 被 text() 消费后
         // 又调用 bytes_stream() 的借用冲突，同时不缓冲整个响应体。
         let request = async move {
-            match send_request(
-                &client,
-                &request_url,
-                &api_key,
+            // 结构体必须在块内构造：块外构造只捕获引用，局部值未随结构体捕获会悬垂。
+            send_with_retry(RetryRequest {
+                client: &client,
+                url: &request_url,
+                api_key: &api_key,
                 timeout,
-                &body,
-                &request_model,
-            )
+                primary: &body,
+                fallback: fallback_body.as_ref(),
+                model: &request_model,
+                max_retries,
+                cancel: &retry_cancel,
+            })
             .await
-            {
-                Ok(response) => Ok(response),
-                Err(Error::Api {
-                    status,
-                    body: error_body,
-                }) if protocol == OpenAiProtocol::Completions
-                    && should_fallback_to_max_tokens(status, &error_body) =>
-                {
-                    debug!(
-                        model = %request_model,
-                        status = status,
-                        "max_completion_tokens unsupported, retrying with max_tokens"
-                    );
-                    match &fallback_body {
-                        Some(fallback) => {
-                            send_request(
-                                &client,
-                                &request_url,
-                                &api_key,
-                                timeout,
-                                fallback,
-                                &request_model,
-                            )
-                            .await
-                        }
-                        None => Err(Error::Api {
-                            status,
-                            body: error_body,
-                        }),
-                    }
-                }
-                Err(error) => {
-                    if let Error::Api { status, body: text } = &error {
-                        debug!(
-                            model = %request_model,
-                            status = *status,
-                            body = %clip_response(text),
-                            "no max_tokens fallback, returning provider error"
-                        );
-                    }
-                    Err(error)
-                }
-            }
         };
 
         Box::pin(try_stream! {
@@ -403,8 +505,63 @@ impl Provider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn is_retryable_whitelists_transient_errors() {
+        let api = |status| Error::Api {
+            status,
+            body: String::new(),
+        };
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(is_retryable(&api(status)), "status {status} should retry");
+        }
+        for status in [400, 401, 403, 404, 422] {
+            assert!(
+                !is_retryable(&api(status)),
+                "status {status} must not retry"
+            );
+        }
+        let parse_error = Error::ParseResponse {
+            model: "m".to_owned(),
+            payload: "x".to_owned(),
+            source: serde_json::from_str::<Value>("{").unwrap_err(),
+        };
+        assert!(!is_retryable(&parse_error));
+        assert!(!is_retryable(&Error::Stream("broken".to_owned())));
+        assert!(!is_retryable(&Error::Cancelled));
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_integer_seconds_only() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(5)));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(reqwest::header::RETRY_AFTER, "abc".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn backoff_delay_grows_exponentially_and_caps() {
+        let base = Duration::from_secs(1);
+        let max = Duration::from_secs(30);
+        assert_eq!(backoff_delay(0, base, max), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1, base, max), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2, base, max), Duration::from_secs(4));
+        assert_eq!(backoff_delay(10, base, max), max);
+        assert_eq!(backoff_delay(u32::MAX, base, max), max);
+    }
 
     #[test]
     fn discovered_models_parse_vendor_extensions() {
@@ -651,5 +808,223 @@ data: [DONE]
                 .any(|event| matches!(event, crate::StreamEvent::Usage(_)))
         );
         assert_eq!(events.last(), Some(&crate::StreamEvent::MessageStop));
+    }
+
+    const SSE_TEXT: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+
+    /// 假 server：按序返回 (状态码, 响应体, Retry-After)，记录每次请求原文。
+    async fn mock_server(
+        replies: Vec<(u16, &'static str, Option<u64>)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body, retry_after) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                seen.push(String::from_utf8_lossy(&request).into_owned());
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    429 => "Too Many Requests",
+                    500 => "Internal Server Error",
+                    503 => "Service Unavailable",
+                    _ => "OK",
+                };
+                let retry_header = retry_after
+                    .map(|secs| format!("Retry-After: {secs}\r\n"))
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n{retry_header}\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                drop(socket);
+            }
+            seen
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    /// 消费一次流式请求，返回全部结果。
+    async fn collect_stream(
+        provider: &OpenAiProvider,
+        cancel: CancellationToken,
+    ) -> Vec<Result<crate::StreamEvent>> {
+        let model = Model::new("m", "openai");
+        provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &RequestOptions::default(),
+                cancel,
+            )
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn retries_on_429_respecting_retry_after() {
+        let (url, server) =
+            mock_server(vec![(429, "rate limited", Some(0)), (200, SSE_TEXT, None)]).await;
+        let provider = OpenAiProvider::new(url, "key").with_max_retries(2);
+        let events = collect_stream(&provider, CancellationToken::new()).await;
+        assert_eq!(server.await.unwrap().len(), 2);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Ok(crate::StreamEvent::ContentBlockDelta {
+                    delta: crate::ContentDelta::Text { text }, ..
+                }) if text == "hi"
+            )),
+            "events: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_on_consecutive_server_errors() {
+        let (url, server) = mock_server(vec![
+            (503, "busy", Some(0)),
+            (503, "busy", Some(0)),
+            (200, SSE_TEXT, None),
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, "key").with_max_retries(2);
+        let events = collect_stream(&provider, CancellationToken::new()).await;
+        assert_eq!(server.await.unwrap().len(), 3);
+        assert!(events.iter().all(|event| event.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn stops_after_retry_budget_exhausted() {
+        let (url, server) = mock_server(vec![
+            (500, "boom", Some(0)),
+            (500, "boom", Some(0)),
+            (500, "boom", Some(0)),
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, "key").with_max_retries(2);
+        let events = collect_stream(&provider, CancellationToken::new()).await;
+        assert_eq!(server.await.unwrap().len(), 3);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Err(Error::Api { status: 500, .. })))
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_auth_or_client_errors() {
+        for status in [401, 403, 400] {
+            let (url, server) = mock_server(vec![(status, "bad", None)]).await;
+            let provider = OpenAiProvider::new(url, "key").with_max_retries(3);
+            let events = collect_stream(&provider, CancellationToken::new()).await;
+            assert_eq!(server.await.unwrap().len(), 1, "status {status}");
+            assert!(events.iter().any(|event| event.is_err()));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_precedes_retry_and_ignores_retry_after() {
+        let (url, server) = mock_server(vec![
+            (
+                400,
+                "Unrecognized request argument supplied: max_completion_tokens",
+                Some(5),
+            ),
+            (503, "busy", Some(0)),
+            (200, SSE_TEXT, None),
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, "key").with_max_retries(2);
+        let events = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_stream(&provider, CancellationToken::new()),
+        )
+        .await
+        .expect("fallback must not wait on Retry-After");
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].contains("max_completion_tokens"));
+        assert!(seen[1].contains("\"max_tokens\"") && !seen[1].contains("max_completion_tokens"));
+        assert!(events.iter().all(|event| event.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn retries_when_error_body_is_empty() {
+        let (url, server) = mock_server(vec![(500, "", Some(0)), (200, SSE_TEXT, None)]).await;
+        let provider = OpenAiProvider::new(url, "key").with_max_retries(2);
+        let events = collect_stream(&provider, CancellationToken::new()).await;
+        assert_eq!(server.await.unwrap().len(), 2);
+        assert!(events.iter().all(|event| event.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn max_retries_zero_disables_retry() {
+        let (url, server) = mock_server(vec![(500, "boom", Some(0))]).await;
+        let provider = OpenAiProvider::new(url, "key").with_max_retries(0);
+        let events = collect_stream(&provider, CancellationToken::new()).await;
+        assert_eq!(server.await.unwrap().len(), 1);
+        assert!(events.iter().any(|event| event.is_err()));
+    }
+
+    #[test]
+    fn clone_preserves_max_retries() {
+        let provider = OpenAiProvider::new("http://x", "key").with_max_retries(7);
+        assert_eq!(provider.clone().max_retries(), 7);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_backoff_stops_retrying() {
+        let (url, server) = mock_server(vec![(500, "boom", Some(30))]).await;
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let provider = OpenAiProvider::new(url, "key").with_max_retries(3);
+            collect_stream(&provider, task_cancel).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        let events = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancel must interrupt backoff")
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Err(Error::Cancelled)))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timeout_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let server_count = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            server_count.fetch_add(1, Ordering::SeqCst);
+            // 接受连接但不回响应，保持足够久以触发客户端超时。
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            drop(socket);
+        });
+        let provider =
+            OpenAiProvider::with_timeout(format!("http://{addr}/v1"), "key", 1).with_max_retries(3);
+        let events = collect_stream(&provider, CancellationToken::new()).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Err(Error::Http(source)) if source.is_timeout()))
+        );
+        server.await.unwrap();
     }
 }

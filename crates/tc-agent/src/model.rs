@@ -44,6 +44,7 @@ fn discovered_choice(
         kind: entry.kind.clone(),
         base_url: entry.base_url.clone(),
         timeout: entry.timeout,
+        max_retries: entry.max_retries,
         api_key,
         default: entry.default_model.as_deref() == Some(model.id.as_str())
             || defaults.model.as_deref() == Some(model.id.as_str()),
@@ -210,7 +211,8 @@ pub(crate) fn runtime_from_choice(
         api_key,
         choice.timeout,
         protocol,
-    );
+    )
+    .with_max_retries(choice.max_retries);
     let mut model = Model::with_options(
         choice.model.id.clone(),
         choice.provider.clone(),
@@ -296,12 +298,13 @@ fn open_model_selector(
 }
 
 /// 记录切换后实际生效的模型参数。
-fn log_model_switched(model: &Model) {
+fn log_model_switched(model: &Model, provider: &OpenAiProvider) {
     info!(
         provider = %model.provider,
         model = %model.id,
         context_window = model.context_window,
         max_tokens = model.max_output_tokens,
+        max_retries = provider.max_retries(),
         reasoning = model.reasoning,
         reasoning_effort = ?model.reasoning_effort,
         "model switched"
@@ -355,7 +358,7 @@ pub(crate) async fn apply_model_command(
             Ok((next_provider, next_model)) => {
                 *ctx.provider = next_provider;
                 *ctx.model = next_model;
-                log_model_switched(ctx.model);
+                log_model_switched(ctx.model, ctx.provider);
                 let _ = ctx.info_tx.send(format!(
                     "model switched to {}/{}",
                     choice.provider, choice.model.id
@@ -395,7 +398,7 @@ pub(crate) fn select_model_runtime(
             Ok((next_provider, next_model)) => {
                 *provider = next_provider;
                 *model = next_model;
-                log_model_switched(model);
+                log_model_switched(model, provider);
                 let _ = info_tx.send(format!(
                     "model switched to {}/{}",
                     choice.provider, choice.model.id
@@ -443,6 +446,7 @@ mod tests {
                 api_key_env: "TOYCODE_TEST_KEY".to_owned(),
                 env_file,
                 timeout: 30,
+                max_retries: 2,
             },
         );
         Config {
@@ -503,6 +507,7 @@ mod tests {
             kind: "openai-completions".to_owned(),
             base_url: "http://localhost/v1".to_owned(),
             timeout: 30,
+            max_retries: 2,
             api_key: api_key.map(str::to_owned),
             default: false,
             base_model: tc_config::ModelEntry {
@@ -592,6 +597,7 @@ mod tests {
             api_key_env: "K".to_owned(),
             env_file: None,
             timeout: 30,
+            max_retries: 2,
         };
         let defaults = DefaultConfig {
             provider: None,
@@ -614,6 +620,7 @@ mod tests {
         assert_eq!(choice.model.max_tokens, 32768);
         assert!(choice.model.reasoning);
         assert_eq!(choice.model.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(choice.max_retries, entry.max_retries);
         assert!(choice.default);
 
         let explicit = DiscoveredModel {
@@ -767,5 +774,13 @@ mod tests {
             ModelUi::Open { search, .. } => assert_eq!(search, "missing"),
             ModelUi::Update { .. } => panic!("selector should open"),
         }
+    }
+
+    #[test]
+    fn runtime_from_choice_applies_max_retries() {
+        let mut choice = test_choice("p", "m", Some("k"));
+        choice.max_retries = 7;
+        let (provider, _) = runtime_from_choice(&choice).unwrap();
+        assert_eq!(provider.max_retries(), 7);
     }
 }
