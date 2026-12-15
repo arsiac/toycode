@@ -9,7 +9,7 @@ use crate::skills;
 use tc_config::{self, Env, Profile};
 
 /// 基础系统提示词：只固定角色与工具使用约定。
-pub const BASE_SYSTEM_PROMPT: &str = "You are a coding agent. Inspect the workspace with the provided tools before changing files, and report progress concisely.";
+pub const BASE_SYSTEM_PROMPT: &str = "You are a coding agent. Inspect the workspace with the provided tools before changing files, and report progress concisely. Show file paths clearly when working with files.";
 
 /// 带来源路径的指令文本。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,15 +56,22 @@ fn read_instruction(path: &Path) -> Option<SourceText> {
 pub struct InstructionSet {
     user: Option<SourceText>,
     project: Vec<SourceText>,
+    cwd: Option<PathBuf>,
     skills: String,
 }
 
 impl InstructionSet {
     /// 构造指令集合。
-    pub fn new(user: Option<SourceText>, project: Vec<SourceText>, skills: String) -> Self {
+    pub fn new(
+        user: Option<SourceText>,
+        project: Vec<SourceText>,
+        cwd: Option<PathBuf>,
+        skills: String,
+    ) -> Self {
         Self {
             user,
             project,
+            cwd,
             skills,
         }
     }
@@ -72,6 +79,11 @@ impl InstructionSet {
     /// 渲染为单条系统消息文本，每段标注来源绝对路径。
     pub fn render(&self) -> String {
         let mut output = BASE_SYSTEM_PROMPT.to_owned();
+        if let Some(cwd) = &self.cwd {
+            output.push_str("\n\n<cwd>\n");
+            output.push_str(&escape_xml(&cwd.to_string_lossy()));
+            output.push_str("\n</cwd>");
+        }
         if let Some(source) = &self.user {
             push_source(&mut output, source);
         }
@@ -87,11 +99,14 @@ impl InstructionSet {
 }
 
 /// 构造每轮投影的常驻层：单条 System 消息。
-pub fn build_layers(profile: Profile, env: &Env) -> Vec<AgentMessage> {
+pub fn build_layers(profile: Profile, env: &Env, tools: &[String]) -> Vec<AgentMessage> {
+    let cwd = env.cwd.clone();
+    let project = cwd.as_deref().map(load_project).unwrap_or_default();
     let set = InstructionSet::new(
         load_user(profile, env),
-        load_project(&env.cwd.clone().unwrap_or_default()),
-        skills::load_index(profile, env),
+        project,
+        cwd,
+        skills::load_index(profile, env, tools),
     );
     vec![AgentMessage::system(set.render())]
 }
@@ -205,7 +220,8 @@ mod tests {
             cwd: Some(project.clone()),
             ..Env::default()
         };
-        let layers = build_layers(Profile::Dev, &env);
+        let tools = vec!["read".to_owned()];
+        let layers = build_layers(Profile::Dev, &env, &tools);
         assert_eq!(layers.len(), 1);
         let AgentMessage::System { text } = &layers[0] else {
             panic!("expected system layer");
@@ -213,9 +229,76 @@ mod tests {
         assert!(text.contains("<instruction source="));
         assert!(text.contains("user rule"));
         assert!(text.contains("project rule"));
+        assert!(text.contains(&format!("<cwd>\n{}\n</cwd>", project.to_string_lossy())));
+        assert!(text.find("<cwd>").unwrap() < text.find("<instruction source=").unwrap());
         assert!(text.contains("<available_skills>"));
+        assert!(text.contains("Use the read tool"));
         assert!(text.contains("Demo skill"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn build_layers_omits_cwd_when_missing() {
+        let layers = build_layers(Profile::Release, &Env::default(), &[]);
+        let AgentMessage::System { text } = &layers[0] else {
+            panic!("expected system layer");
+        };
+        assert!(!text.contains("<cwd>"));
+    }
+
+    #[test]
+    fn render_keeps_native_windows_and_unc_paths() {
+        for raw in [r"C:\Users\dev\project", r"\\server\share\dir"] {
+            let set =
+                InstructionSet::new(None, Vec::new(), Some(PathBuf::from(raw)), String::new());
+            let text = set.render();
+            assert!(text.contains(&format!("<cwd>\n{raw}\n</cwd>")));
+        }
+    }
+
+    #[test]
+    fn render_escapes_cwd_xml() {
+        let set = InstructionSet::new(
+            None,
+            Vec::new(),
+            Some(PathBuf::from(r"C:\work\a&b<c>")),
+            String::new(),
+        );
+        assert!(
+            set.render()
+                .contains("<cwd>\nC:\\work\\a&amp;b&lt;c&gt;\n</cwd>")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_layers_uses_real_current_dir_on_windows() {
+        let cwd = std::env::current_dir().unwrap();
+        let env = Env {
+            cwd: Some(cwd.clone()),
+            ..Env::default()
+        };
+        let layers = build_layers(Profile::Release, &env, &[]);
+        let AgentMessage::System { text } = &layers[0] else {
+            panic!("expected system layer");
+        };
+        assert!(cwd.is_absolute());
+        assert!(text.contains(&format!("<cwd>\n{}\n</cwd>", cwd.to_string_lossy())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_project_finds_nested_instructions_on_windows() {
+        let root = temp_root("windows-nested");
+        let project = root.join("work/project");
+        let _ = fs::remove_dir_all(&root);
+        write(&root.join("AGENTS.md"), "root rule");
+        write(&project.join("AGENTS.md"), "project rule");
+        let sources = load_project(&project);
+        assert!(sources.iter().any(|source| source.text == "root rule"));
+        assert_eq!(sources.last().unwrap().text, "project rule");
+        assert_eq!(sources.last().unwrap().path, project.join("AGENTS.md"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -229,6 +312,7 @@ mod tests {
                 path: PathBuf::from("/proj/AGENTS.md"),
                 text: "project".to_owned(),
             }],
+            None,
             "<available_skills></available_skills>".to_owned(),
         );
         let text = set.render();

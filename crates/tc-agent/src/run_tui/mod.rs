@@ -23,7 +23,7 @@ use tracing::error;
 
 use crate::app::{
     build_transform, find_previous_summary, git_branch, lineage_text, load_session,
-    provider_setup_notice, short_cwd, tool_summary,
+    provider_setup_notice, short_cwd, tool_summary, visible_tool_names,
 };
 use crate::model::{ModelCmdCtx, apply_model_command, model_arg, select_model_runtime};
 use crate::run_once::{CompactionGuard, FinishSessionParams, finish_session};
@@ -320,7 +320,9 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         messages.push(AgentMessage::user(prompt.clone()));
         let _ = user_tx.send(prompt.clone());
         session.append(AgentMessage::user(prompt));
-        let (summary_lock, transform, instruction_tokens) = build_transform(&session, env);
+        let tool_names = visible_tool_names(config, &extensions);
+        let (summary_lock, transform, instruction_tokens) =
+            build_transform(&session, env, &tool_names);
 
         let cancel = CancellationToken::new();
         let (steering_tx, steering_rx) = mpsc::unbounded_channel::<String>();

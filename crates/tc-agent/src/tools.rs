@@ -46,7 +46,7 @@ impl ToolDefinition for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file with optional line offset and limit."
+        "Read a text file with optional line offset and limit. Prefer read to inspect files instead of shell commands (cat, sed, Get-Content)."
     }
 
     fn parameters(&self) -> &Value {
@@ -96,7 +96,7 @@ impl ToolDefinition for WriteTool {
     }
 
     fn description(&self) -> &str {
-        "Create or overwrite a file. Parent directories are created."
+        "Create or overwrite a file. Parent directories are created. Use write only for new files or complete rewrites."
     }
 
     fn parameters(&self) -> &Value {
@@ -155,7 +155,7 @@ impl ToolDefinition for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace an exact text occurrence in a file."
+        "Replace an exact text occurrence in a file. Read the file first and provide a unique, exact old_text."
     }
 
     fn parameters(&self) -> &Value {
@@ -428,6 +428,25 @@ mod tests {
 
     fn args(value: Value) -> Value {
         value
+    }
+
+    #[test]
+    fn tool_descriptions_state_file_inspection_constraints() {
+        assert!(
+            ReadTool
+                .description()
+                .contains("Prefer read to inspect files")
+        );
+        assert!(
+            WriteTool
+                .description()
+                .contains("Use write only for new files or complete rewrites.")
+        );
+        assert!(
+            EditTool
+                .description()
+                .contains("Read the file first and provide a unique, exact old_text.")
+        );
     }
 
     #[tokio::test]

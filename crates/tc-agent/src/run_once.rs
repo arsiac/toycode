@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::app::{build_transform, find_previous_summary, handle_command, load_session};
+use crate::app::{
+    build_transform, find_previous_summary, handle_command, load_session, visible_tool_names,
+};
 use crate::{RunMode, RunOptions, RunStoppedError};
 
 /// 停止原因说明前缀，写入会话以便恢复后可见。
@@ -166,7 +168,8 @@ pub(crate) async fn run_once(params: RunOnceParams<'_>) -> Result<(), Box<dyn Er
     // 非交互模式无 follow-up 来源；core 保留该能力，待设计确定后接线。
     let (follow_tx, follow_rx) = mpsc::unbounded_channel::<String>();
     drop(follow_tx);
-    let (summary, transform, instruction_tokens) = build_transform(&session, env);
+    let tool_names = visible_tool_names(config, &extensions);
+    let (summary, transform, instruction_tokens) = build_transform(&session, env, &tool_names);
 
     let cancel = CancellationToken::new();
     let signal_cancel = cancel.clone();

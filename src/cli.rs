@@ -1,6 +1,7 @@
 //! 命令行参数定义与解析。
 
 use std::error::Error;
+use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 use clap::{Parser, ValueEnum};
@@ -61,6 +62,13 @@ struct RawCli {
         help = "Max agent turns; 0 means unlimited (overrides configuration)"
     )]
     max_turns: Option<usize>,
+    /// 启动时切换到的工作目录。
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Working directory; defaults to the current directory"
+    )]
+    cwd: Option<PathBuf>,
 }
 
 /// 解析后的命令行参数。
@@ -80,6 +88,8 @@ pub struct Cli {
     pub continue_session: bool,
     /// 最大轮次数；None 表示回退到配置值。
     pub max_turns: Option<usize>,
+    /// 启动时切换的工作目录；None 表示使用进程当前目录。
+    pub cwd: Option<PathBuf>,
 }
 
 impl From<RawCli> for Cli {
@@ -96,6 +106,7 @@ impl From<RawCli> for Cli {
             plan: raw.plan,
             continue_session: raw.continue_session,
             max_turns: raw.max_turns,
+            cwd: raw.cwd,
         }
     }
 }
@@ -210,7 +221,25 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::DisplayHelp);
             assert!(error.to_string().contains("--provider"));
             assert!(error.to_string().contains("--model"));
+            assert!(error.to_string().contains("--cwd"));
         }
+    }
+
+    #[test]
+    fn cwd_flag_is_parsed() {
+        let cli = parse_args_from(["--cwd", "/work", "hi"]).unwrap();
+        assert_eq!(cli.cwd.as_deref(), Some(std::path::Path::new("/work")));
+        let cli = parse_args_from(["--cwd=relative/dir"]).unwrap();
+        assert_eq!(
+            cli.cwd.as_deref(),
+            Some(std::path::Path::new("relative/dir"))
+        );
+        assert_eq!(parse_args_from(["hi"]).unwrap().cwd, None);
+    }
+
+    #[test]
+    fn cwd_flag_requires_value() {
+        assert!(parse_args_from(["--cwd"]).is_err());
     }
 
     #[test]

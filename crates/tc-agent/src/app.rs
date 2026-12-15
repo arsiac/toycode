@@ -9,7 +9,7 @@ use crate::context;
 use crate::extensions::{PathGuardExtension, PlanModeExtension};
 use crate::instructions;
 use crate::session::{Session, SessionManager};
-use crate::tools::{configured_registry, default_definitions};
+use crate::tools::{configured_registry, default_definitions, enabled_tool_names};
 use tc_ai::{Model, OpenAiProvider};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{AgentMessage, ContextTransform, ExtensionRegistry, wrap_tool_definition};
@@ -179,16 +179,26 @@ pub(crate) fn load_session(
     Ok(created)
 }
 
+/// 计算当前轮次可见的工具名：静态启用集与扩展当前白名单的交集。
+pub(crate) fn visible_tool_names(config: &Config, extensions: &ExtensionRegistry) -> Vec<String> {
+    let mut names = enabled_tool_names(std::env::consts::OS, &config.tools);
+    if let Some(active) = extensions.active_tool_names() {
+        names.retain(|name| active.contains(name));
+    }
+    names
+}
+
 /// 构造带指令层与压缩摘要的上下文变换。
 pub(crate) fn build_transform(
     session: &Session,
     env: &Env,
+    tools: &[String],
 ) -> (Arc<RwLock<Option<AgentMessage>>>, ContextTransform, u64) {
     let previous = find_previous_summary(session);
     let summary = Arc::new(RwLock::new(previous.map(|text| {
         AgentMessage::system(format!("{}{text}", compact::SUMMARY_PREFIX))
     })));
-    let layers = instructions::build_layers(Profile::current(), env);
+    let layers = instructions::build_layers(Profile::current(), env, tools);
     let instruction_tokens = context::estimate_tokens(&layers);
     let transform = context::transform_with_layers(summary.clone(), layers);
     (summary, transform, instruction_tokens)

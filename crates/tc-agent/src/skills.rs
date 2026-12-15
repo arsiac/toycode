@@ -18,8 +18,24 @@ pub fn skills_dir(profile: Profile, env: &Env) -> Option<PathBuf> {
     )
 }
 
+/// 根据当前可见工具选择读取 SKILL.md 的指引文案。
+fn read_guidance(tools: &[String]) -> &'static str {
+    let has = |name: &str| tools.iter().any(|tool| tool == name);
+    if has("read") {
+        "Use the read tool to load a skill's file when the task matches its description."
+    } else if has("bash") && has("powershell") {
+        "Use bash or PowerShell to load a skill's file when the task matches its description."
+    } else if has("bash") {
+        "Use bash to load a skill's file when the task matches its description."
+    } else if has("powershell") {
+        "Use PowerShell to load a skill's file when the task matches its description."
+    } else {
+        "Load a skill's file when the task matches its description."
+    }
+}
+
 /// 扫描 skills 目录并渲染 available_skills 索引，空目录返回空串。
-pub fn load_index(profile: Profile, env: &Env) -> String {
+pub fn load_index(profile: Profile, env: &Env, tools: &[String]) -> String {
     let Some(root) = skills_dir(profile, env) else {
         return String::new();
     };
@@ -45,7 +61,12 @@ pub fn load_index(profile: Profile, env: &Env) -> String {
     if skills.is_empty() {
         return String::new();
     }
-    let mut output = String::from("<available_skills>");
+    let mut output =
+        String::from("The following skills provide specialized instructions for specific tasks.\n");
+    output.push_str(read_guidance(tools));
+    output.push_str(
+        "\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>",
+    );
     for (name, description, path) in skills {
         output.push_str("\n<skill>\n<name>");
         output.push_str(&escape_xml(&name));
@@ -93,6 +114,10 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    fn tools(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
     #[test]
     fn index_renders_skills_sorted_by_name() {
         let root = temp_root("index");
@@ -109,7 +134,13 @@ mod tests {
             cwd: Some(root.clone()),
             ..Env::default()
         };
-        let index = load_index(Profile::Dev, &env);
+        let index = load_index(Profile::Dev, &env, &tools(&["read"]));
+        assert!(index.starts_with(
+            "The following skills provide specialized instructions for specific tasks."
+        ));
+        assert!(index.contains("Use the read tool to load a skill's file"));
+        assert!(index.contains("Resolve relative paths against the skill's directory"));
+        assert!(index.contains("<available_skills>"));
         assert!(index.contains("<name>alpha</name>"));
         assert!(index.contains("<description>Do alpha things</description>"));
         assert!(index.contains("<location>"));
@@ -125,8 +156,20 @@ mod tests {
             cwd: Some(root.clone()),
             ..Env::default()
         };
-        assert_eq!(load_index(Profile::Dev, &env), "");
+        assert_eq!(load_index(Profile::Dev, &env, &tools(&["read"])), "");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guidance_follows_enabled_tools() {
+        assert!(read_guidance(&tools(&["read", "bash"])).starts_with("Use the read tool"));
+        assert!(read_guidance(&tools(&["bash"])).contains("Use bash to load"));
+        assert!(read_guidance(&tools(&["powershell"])).contains("Use PowerShell to load"));
+        assert!(read_guidance(&tools(&["bash", "powershell"])).contains("Use bash or PowerShell"));
+        assert_eq!(
+            read_guidance(&tools(&[])),
+            "Load a skill's file when the task matches its description."
+        );
     }
 
     #[test]
@@ -161,7 +204,7 @@ mod tests {
             cwd: Some(root.clone()),
             ..Env::default()
         };
-        assert_eq!(load_index(Profile::Dev, &env), "");
+        assert_eq!(load_index(Profile::Dev, &env, &tools(&["read"])), "");
         let _ = fs::remove_dir_all(&root);
     }
 }
