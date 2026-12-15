@@ -312,61 +312,102 @@ async fn execute_batch(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+/// Agent 运行的公共输入。
+pub struct AgentRun<'a> {
+    /// 模型提供者。
+    pub provider: &'a dyn Provider,
+    /// 本次运行使用的模型。
+    pub model: &'a Model,
+    /// 会话消息，运行过程中原地追加。
+    pub messages: &'a mut Vec<AgentMessage>,
+    /// 用户转向消息通道。
+    pub steering: mpsc::UnboundedReceiver<String>,
+    /// 运行后续接消息通道。
+    pub follow_up: mpsc::UnboundedReceiver<String>,
+    /// 取消令牌。
+    pub cancel: CancellationToken,
+    /// Agent 事件发送端。
+    pub events: mpsc::UnboundedSender<AgentEvent>,
+    /// 循环可调参数。
+    pub options: AgentOptions,
+}
+
+/// run_agent 的入参：公共输入 + 工具注册表。
+pub struct RunAgentParams<'a> {
+    /// 公共输入。
+    pub run: AgentRun<'a>,
+    /// 工具注册表，内部据此构造扩展。
+    pub tools: Arc<ToolRegistry>,
+}
+
+/// run_agent_with_transform 的入参：公共输入 + 工具 + 可选上下文变换。
+pub struct RunAgentTransformParams<'a> {
+    /// 公共输入。
+    pub run: AgentRun<'a>,
+    /// 工具注册表，内部据此构造扩展。
+    pub tools: Arc<ToolRegistry>,
+    /// 可选的上下文变换。
+    pub transform: Option<ContextTransform>,
+}
+
+/// run_agent_with_extensions 的入参：公共输入 + 扩展注册表 + 可选变换。
+pub struct RunAgentExtensionsParams<'a> {
+    /// 公共输入。
+    pub run: AgentRun<'a>,
+    /// 扩展注册表。
+    pub extensions: Arc<ExtensionRegistry>,
+    /// 可选的上下文变换。
+    pub transform: Option<ContextTransform>,
+}
+
 /// 运行一次完整 Agent 循环。
-#[allow(clippy::too_many_arguments)]
-pub async fn run_agent(
-    provider: &dyn Provider,
-    model: &Model,
-    messages: &mut Vec<AgentMessage>,
-    tools: Arc<ToolRegistry>,
-    steering: mpsc::UnboundedReceiver<String>,
-    follow_up: mpsc::UnboundedReceiver<String>,
-    cancel: CancellationToken,
-    events: mpsc::UnboundedSender<AgentEvent>,
-    options: AgentOptions,
-) -> Result<(), AgentError> {
-    run_agent_with_transform(
-        provider, model, messages, tools, steering, follow_up, cancel, events, options, None,
-    )
+pub async fn run_agent(params: RunAgentParams<'_>) -> Result<(), AgentError> {
+    let RunAgentParams { run, tools } = params;
+    run_agent_with_transform(RunAgentTransformParams {
+        run,
+        tools,
+        transform: None,
+    })
     .await
 }
 
 /// 运行一次带上下文变换的 Agent 循环。
-#[allow(clippy::too_many_arguments)]
 pub async fn run_agent_with_transform(
-    provider: &dyn Provider,
-    model: &Model,
-    messages: &mut Vec<AgentMessage>,
-    tools: Arc<ToolRegistry>,
-    steering: mpsc::UnboundedReceiver<String>,
-    follow_up: mpsc::UnboundedReceiver<String>,
-    cancel: CancellationToken,
-    events: mpsc::UnboundedSender<AgentEvent>,
-    options: AgentOptions,
-    transform: Option<ContextTransform>,
+    params: RunAgentTransformParams<'_>,
 ) -> Result<(), AgentError> {
-    let extensions = Arc::new(ExtensionRegistry::with_tools((*tools).clone()));
-    run_agent_with_extensions(
-        provider, model, messages, extensions, steering, follow_up, cancel, events, options,
+    let RunAgentTransformParams {
+        run,
+        tools,
         transform,
-    )
+    } = params;
+    let extensions = Arc::new(ExtensionRegistry::with_tools((*tools).clone()));
+    run_agent_with_extensions(RunAgentExtensionsParams {
+        run,
+        extensions,
+        transform,
+    })
     .await
 }
 
 /// 运行一次带扩展的 Agent 循环。
-#[allow(clippy::too_many_arguments)]
 pub async fn run_agent_with_extensions(
-    provider: &dyn Provider,
-    model: &Model,
-    messages: &mut Vec<AgentMessage>,
-    extensions: Arc<ExtensionRegistry>,
-    mut steering: mpsc::UnboundedReceiver<String>,
-    mut follow_up: mpsc::UnboundedReceiver<String>,
-    cancel: CancellationToken,
-    events: mpsc::UnboundedSender<AgentEvent>,
-    options: AgentOptions,
-    transform: Option<ContextTransform>,
+    params: RunAgentExtensionsParams<'_>,
 ) -> Result<(), AgentError> {
+    let RunAgentExtensionsParams {
+        run:
+            AgentRun {
+                provider,
+                model,
+                messages,
+                mut steering,
+                mut follow_up,
+                cancel,
+                events,
+                options,
+            },
+        extensions,
+        transform,
+    } = params;
     emit(&events, AgentEvent::AgentStart);
     let mut hook_context = HookContext::new(HookEvent::AgentStart);
     let _ = extensions.run_hooks(HookEvent::AgentStart, &mut hook_context);

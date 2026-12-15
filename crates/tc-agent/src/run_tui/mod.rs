@@ -10,10 +10,11 @@ use crate::session::{ForkResult, Session, SessionManager};
 use tc_ai::{Model, OpenAiProvider};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{
-    AgentEvent, AgentMessage, AgentOptions, ExtensionRegistry, run_agent_with_extensions,
+    AgentEvent, AgentMessage, AgentOptions, AgentRun, ExtensionRegistry, RunAgentExtensionsParams,
+    run_agent_with_extensions,
 };
 use tc_tui::{
-    EditorUi, FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneUi, TuiEnv,
+    EditorUi, FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuiEnv, TuneUi,
     UiInput, UiMailbox, run_tui,
 };
 use tokio::sync::mpsc;
@@ -25,7 +26,7 @@ use crate::app::{
     provider_setup_notice, short_cwd, tool_summary,
 };
 use crate::model::{ModelCmdCtx, apply_model_command, model_arg, select_model_runtime};
-use crate::run_once::finish_session;
+use crate::run_once::{FinishSessionParams, finish_session};
 use crate::tune::{CommitCtx, TuneState, commit, field_infos, tune_arg, tune_set_arg};
 use tc_config::ModelOverride;
 
@@ -39,9 +40,11 @@ mod tune;
 #[cfg(test)]
 mod tests;
 
-use command::{parse_command, Command, Flow};
+use command::{Command, Flow, parse_command};
 use compact::apply_compact_summary;
-use dispatch::{dispatch_idle, dispatch_running, format_runtime_error, CompactState, IdleCtx, RunCtx, UiSenders};
+use dispatch::{
+    CompactState, IdleCtx, RunCtx, UiSenders, dispatch_idle, dispatch_running, format_runtime_error,
+};
 
 #[cfg(test)]
 use compact::*;
@@ -157,7 +160,6 @@ fn footer_info(model: &Model, branch: &str, tokens: u64) -> FooterInfo {
     }
 }
 /// 启动 TUI 并驱动 agent 轮次循环。
-#[allow(clippy::drop_non_drop)] // 显式 drop 借用视图以释放字段借用，见 §6.4 不变量
 pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> {
     let TuiRun {
         env,
@@ -284,7 +286,6 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                             Flow::Continue
                         }
                     };
-                    drop(idle_ctx);
                     match flow {
                         Flow::Quit => break,
                         Flow::Continue | Flow::Unknown | Flow::Rejected(_) => {}
@@ -330,18 +331,20 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
             rx: compact_rx,
         };
         let result = {
-            let agent = run_agent_with_extensions(
-                &provider,
-                &model,
-                &mut messages,
-                Arc::clone(&extensions),
-                steering_rx,
-                follow_rx,
-                cancel.clone(),
-                events_tx.clone(),
-                AgentOptions::default(),
-                Some(transform),
-            );
+            let agent = run_agent_with_extensions(RunAgentExtensionsParams {
+                run: AgentRun {
+                    provider: &provider,
+                    model: &model,
+                    messages: &mut messages,
+                    steering: steering_rx,
+                    follow_up: follow_rx,
+                    cancel: cancel.clone(),
+                    events: events_tx.clone(),
+                    options: AgentOptions::default(),
+                },
+                extensions: Arc::clone(&extensions),
+                transform: Some(transform),
+            });
             tokio::pin!(agent);
             loop {
                 tokio::select! {
@@ -365,7 +368,6 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                                 quitting: &mut quitting,
                             };
                             let flow = dispatch_running(parse_command(&command), &mut run_ctx).await;
-                            drop(run_ctx);
                             let _ = flow;
                         }
                     },
@@ -389,7 +391,9 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
             }
         };
         // agent 先结束时仍需收完后台摘要，避免丢失手动压缩结果。
-        if compact.running && let Some(summary) = compact.rx.recv().await {
+        if compact.running
+            && let Some(summary) = compact.rx.recv().await
+        {
             apply_compact_summary(summary, &mut session, &mut manager, &events_tx, hint_tx);
             let _ = info_tx.send(footer_info(
                 &model,
@@ -405,17 +409,17 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         match result {
             Ok(()) => {
                 paused = false;
-                if let Err(error) = finish_session(
-                    &mut manager,
-                    &mut session,
+                if let Err(error) = finish_session(FinishSessionParams {
+                    manager: &mut manager,
+                    session: &mut session,
                     messages,
                     before_len,
                     summary,
                     instruction_tokens,
-                    &provider,
-                    &model,
-                    &events_tx,
-                )
+                    provider: &provider,
+                    model: &model,
+                    events: &events_tx,
+                })
                 .await
                 {
                     error!(error = %error, "failed to finish session");

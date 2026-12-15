@@ -1,4 +1,3 @@
-#![allow(clippy::drop_non_drop)] // 测试里显式 drop 借用视图后再断言，表达借用释放点
 use super::*;
 use tc_ai::{ContentDelta, EventStream, LlmMessage, RequestOptions, StreamEvent, ToolSpec};
 
@@ -43,9 +42,7 @@ async fn run_ctx_borrow_view_coexists_with_pinned_agent() {
 fn parse_command_covers_all_families() {
     assert_eq!(
         parse_command("model"),
-        Command::Model {
-            arg: String::new()
-        }
+        Command::Model { arg: String::new() }
     );
     assert_eq!(
         parse_command("model gpt-x"),
@@ -59,12 +56,7 @@ fn parse_command_covers_all_families() {
             spec: "p/m".to_owned()
         }
     );
-    assert_eq!(
-        parse_command("tune"),
-        Command::Tune {
-            arg: String::new()
-        }
-    );
+    assert_eq!(parse_command("tune"), Command::Tune { arg: String::new() });
     assert_eq!(
         parse_command("tune-set x=y"),
         Command::Tune {
@@ -260,7 +252,6 @@ async fn idle_unknown_command_emits_hint() {
         .await
         .unwrap();
     assert_eq!(flow, Flow::Unknown);
-    drop(idle_ctx);
     assert_eq!(hint_rx.try_recv().unwrap(), "Unknown command: /xyz-missing");
 }
 
@@ -299,7 +290,6 @@ async fn running_rejects_resume_with_hint() {
         flow,
         Flow::Rejected("Command unavailable while running: /resume".to_owned())
     );
-    drop(run_ctx);
     assert_eq!(
         hint_rx.try_recv().unwrap(),
         "Command unavailable while running: /resume"
@@ -338,7 +328,6 @@ async fn running_queues_model_switch() {
     };
     let flow = dispatch_running(parse_command("model gpt-x"), &mut run_ctx).await;
     assert_eq!(flow, Flow::Continue);
-    drop(run_ctx);
     assert_eq!(pending_switch.pop_front().unwrap(), "gpt-x");
 }
 
@@ -633,10 +622,9 @@ async fn lineage_command_writes_to_info_not_hint() {
         events: &events_tx,
         model_info: &model_info_tx,
     };
-    let handled =
-        handle_session_command("lineage", &mut session_ctx, CancellationToken::new())
-            .await
-            .unwrap();
+    let handled = handle_session_command("lineage", &mut session_ctx, CancellationToken::new())
+        .await
+        .unwrap();
     assert!(handled);
     assert!(model_info_rx.try_recv().unwrap().contains("Root session"));
     assert!(

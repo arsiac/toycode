@@ -9,7 +9,8 @@ use crate::session::{Session, SessionManager};
 use tc_ai::{Model, OpenAiProvider, Provider};
 use tc_config::{self, Config, Env, ModelOverride, Profile};
 use tc_core::{
-    AgentEvent, AgentMessage, AgentOptions, ExtensionRegistry, run_agent_with_extensions,
+    AgentEvent, AgentMessage, AgentOptions, AgentRun, ExtensionRegistry, RunAgentExtensionsParams,
+    run_agent_with_extensions,
 };
 use tc_tui::{print_json_events, print_text_events};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,18 +21,60 @@ use tracing::debug;
 use crate::app::{build_transform, find_previous_summary, handle_command, load_session};
 use crate::{RunMode, RunOptions};
 
+/// 单次非交互运行的入参集合。
+pub(crate) struct RunOnceParams<'a> {
+    /// 运行环境。
+    pub(crate) env: &'a Env,
+    /// 全局配置。
+    pub(crate) config: &'a Config,
+    /// 模型提供者。
+    pub(crate) provider: &'a OpenAiProvider,
+    /// 本次使用的模型。
+    pub(crate) model: &'a Model,
+    /// 扩展注册表。
+    pub(crate) extensions: Arc<ExtensionRegistry>,
+    /// 运行选项。
+    pub(crate) options: RunOptions,
+    /// 可选模型列表，命令处理会更新它。
+    pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
+    /// 当前模型覆盖项。
+    pub(crate) overrides: &'a [ModelOverride],
+}
+
+/// 会话收尾的入参集合。
+pub(crate) struct FinishSessionParams<'a> {
+    /// 会话管理器。
+    pub(crate) manager: &'a mut SessionManager,
+    /// 当前会话。
+    pub(crate) session: &'a mut Session,
+    /// 本轮产生的消息。
+    pub(crate) messages: Vec<AgentMessage>,
+    /// 运行前的消息数，用于定位新增消息。
+    pub(crate) before_len: usize,
+    /// 压缩摘要写回位置。
+    pub(crate) summary: Arc<RwLock<Option<AgentMessage>>>,
+    /// 指令注入占用的 token 数。
+    pub(crate) instruction_tokens: u64,
+    /// 压缩使用的模型提供者。
+    pub(crate) provider: &'a dyn Provider,
+    /// 压缩使用的模型。
+    pub(crate) model: &'a Model,
+    /// 会话事件发送端。
+    pub(crate) events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
 /// 运行一次非交互会话：读入提示词、启动 agent、输出结果并保存会话。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_once(
-    env: &Env,
-    config: &Config,
-    provider: &OpenAiProvider,
-    model: &Model,
-    extensions: Arc<ExtensionRegistry>,
-    options: RunOptions,
-    choices: &mut Vec<tc_config::ModelChoice>,
-    overrides: &[ModelOverride],
-) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn run_once(params: RunOnceParams<'_>) -> Result<(), Box<dyn Error>> {
+    let RunOnceParams {
+        env,
+        config,
+        provider,
+        model,
+        extensions,
+        options,
+        choices,
+        overrides,
+    } = params;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let prompt = match options.prompt {
         Some(prompt) => prompt,
@@ -43,8 +86,16 @@ pub(crate) async fn run_once(
     eprintln!("[provider] {} ({})", model.provider, model.id);
 
     if let Some(command) = prompt.strip_prefix('/') {
-        return handle_command(command.trim(), config, env, provider, model, choices, overrides)
-            .await;
+        return handle_command(
+            command.trim(),
+            config,
+            env,
+            provider,
+            model,
+            choices,
+            overrides,
+        )
+        .await;
     }
 
     let mut manager = SessionManager::new(Profile::current(), env);
@@ -109,34 +160,36 @@ pub(crate) async fn run_once(
         active_tools = ?extensions.active_tool_names(),
         "agent run starting"
     );
-    let result = run_agent_with_extensions(
-        provider,
-        model,
-        &mut messages,
+    let result = run_agent_with_extensions(RunAgentExtensionsParams {
+        run: AgentRun {
+            provider,
+            model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel,
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
         extensions,
-        steering_rx,
-        follow_rx,
-        cancel,
-        events_tx,
-        AgentOptions::default(),
-        Some(transform),
-    )
+        transform: Some(transform),
+    })
     .await;
 
     signal_task.abort();
     // 收尾事件需在 printer 退出前发出，故先 finish 再等待 printer。
     let finish_result = if result.is_ok() {
-        finish_session(
-            &mut manager,
-            &mut session,
+        finish_session(FinishSessionParams {
+            manager: &mut manager,
+            session: &mut session,
             messages,
             before_len,
             summary,
             instruction_tokens,
             provider,
             model,
-            &finish_events,
-        )
+            events: &finish_events,
+        })
         .await
     } else {
         Ok(())
@@ -149,18 +202,18 @@ pub(crate) async fn run_once(
 }
 
 /// 回写新消息、检查压缩阈值并保存会话。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn finish_session(
-    manager: &mut SessionManager,
-    session: &mut Session,
-    messages: Vec<AgentMessage>,
-    before_len: usize,
-    summary: Arc<RwLock<Option<AgentMessage>>>,
-    instruction_tokens: u64,
-    provider: &dyn Provider,
-    model: &Model,
-    events: &mpsc::UnboundedSender<AgentEvent>,
-) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn finish_session(params: FinishSessionParams<'_>) -> Result<(), Box<dyn Error>> {
+    let FinishSessionParams {
+        manager,
+        session,
+        messages,
+        before_len,
+        summary,
+        instruction_tokens,
+        provider,
+        model,
+        events,
+    } = params;
     for message in messages.into_iter().skip(before_len + 1) {
         session.append(message);
     }
@@ -250,17 +303,17 @@ mod tests {
         };
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
 
-        finish_session(
-            &mut manager,
-            &mut session,
-            vec![AgentMessage::user("hello")],
-            0,
-            Arc::new(RwLock::new(None)),
-            0,
-            &provider,
-            &model,
-            &events_tx,
-        )
+        finish_session(FinishSessionParams {
+            manager: &mut manager,
+            session: &mut session,
+            messages: vec![AgentMessage::user("hello")],
+            before_len: 0,
+            summary: Arc::new(RwLock::new(None)),
+            instruction_tokens: 0,
+            provider: &provider,
+            model: &model,
+            events: &events_tx,
+        })
         .await
         .unwrap();
 
@@ -291,17 +344,17 @@ mod tests {
         let provider = FakeProvider { events: vec![] };
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
 
-        finish_session(
-            &mut manager,
-            &mut session,
-            vec![AgentMessage::user("hello")],
-            0,
-            Arc::new(RwLock::new(None)),
-            0,
-            &provider,
-            &model,
-            &events_tx,
-        )
+        finish_session(FinishSessionParams {
+            manager: &mut manager,
+            session: &mut session,
+            messages: vec![AgentMessage::user("hello")],
+            before_len: 0,
+            summary: Arc::new(RwLock::new(None)),
+            instruction_tokens: 0,
+            provider: &provider,
+            model: &model,
+            events: &events_tx,
+        })
         .await
         .unwrap();
 

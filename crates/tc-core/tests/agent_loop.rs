@@ -13,9 +13,10 @@ use tc_ai::{
     StopReason, StreamEvent, ToolSpec, Usage,
 };
 use tc_core::{
-    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentTool, ExecutionMode, Extension,
-    ExtensionApi, ExtensionRegistry, HookEvent, Semantics, ToolRegistry, ToolResult,
-    normalize_write_target, run_agent, run_agent_with_extensions,
+    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentTool, ExecutionMode,
+    Extension, ExtensionApi, ExtensionRegistry, HookEvent, RunAgentExtensionsParams,
+    RunAgentParams, Semantics, ToolRegistry, ToolResult, normalize_write_target, run_agent,
+    run_agent_with_extensions,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -240,17 +241,19 @@ async fn runs_tool_then_finishes() {
     let provider = FakeProvider::new(turns);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
 
@@ -323,17 +326,19 @@ async fn reasoning_signature_survives_into_next_request() {
     let provider = FakeProvider::new(vec![first, text_turn("done")]);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
 
@@ -342,13 +347,15 @@ async fn reasoning_signature_survives_into_next_request() {
     assert_eq!(seen.len(), 2);
     assert!(
         seen[1].iter().any(|message| {
-            message.content.iter().any(|block| matches!(
-                block,
-                ContentBlock::Thinking {
-                    signature: Some(signature),
-                    ..
-                } if signature == "enc"
-            ))
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking {
+                        signature: Some(signature),
+                        ..
+                    } if signature == "enc"
+                )
+            })
         }),
         "second turn messages: {:?}",
         seen[1]
@@ -386,17 +393,19 @@ async fn signature_from_block_start_survives_finish() {
     let provider = FakeProvider::new(vec![first, text_turn("done")]);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(ToolRegistry::new()),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(ToolRegistry::new()),
+    })
     .await
     .unwrap();
     while events_rx.try_recv().is_ok() {}
@@ -404,13 +413,15 @@ async fn signature_from_block_start_survives_finish() {
     let seen = provider.seen.lock().unwrap();
     assert!(
         seen[1].iter().any(|message| {
-            message.content.iter().any(|block| matches!(
-                block,
-                ContentBlock::Thinking {
-                    signature: Some(signature),
-                    ..
-                } if signature == "from-start"
-            ))
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking {
+                        signature: Some(signature),
+                        ..
+                    } if signature == "from-start"
+                )
+            })
         }),
         "second turn messages: {:?}",
         seen[1]
@@ -447,17 +458,19 @@ async fn parallel_results_keep_original_order() {
     let provider = FakeProvider::new(turns);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
 
@@ -511,17 +524,19 @@ async fn truncation_blocks_tool_execution() {
         max_truncation_retries: 0,
     };
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        options,
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options,
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
 
@@ -550,17 +565,19 @@ async fn cancelled_before_start_skips_provider() {
     let cancel = CancellationToken::new();
     cancel.cancel();
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(ToolRegistry::new()),
-        steering_rx,
-        follow_rx,
-        cancel,
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel,
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(ToolRegistry::new()),
+    })
     .await
     .unwrap();
 
@@ -595,17 +612,19 @@ async fn steering_is_injected_before_next_call() {
     let provider = FakeProvider::new(turns);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
 
@@ -635,17 +654,19 @@ async fn follow_up_continues_same_run() {
     let provider = FakeProvider::new(turns);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(ToolRegistry::new()),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(ToolRegistry::new()),
+    })
     .await
     .unwrap();
 
@@ -703,17 +724,19 @@ async fn final_usage_event_is_authoritative() {
     let provider = FakeProvider::new(turns);
     let model = Model::new("fake", "fake");
 
-    run_agent(
-        &provider,
-        &model,
-        &mut messages,
-        Arc::new(ToolRegistry::new()),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &model,
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(ToolRegistry::new()),
+    })
     .await
     .unwrap();
 
@@ -783,18 +806,20 @@ async fn extension_gate_blocks_tool_execution() {
     let mut messages = vec![AgentMessage::user("go")];
     let provider = FakeProvider::new(turns);
 
-    run_agent_with_extensions(
-        &provider,
-        &Model::new("fake", "fake"),
-        &mut messages,
-        Arc::new(extensions),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-        None,
-    )
+    run_agent_with_extensions(RunAgentExtensionsParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        extensions: Arc::new(extensions),
+        transform: None,
+    })
     .await
     .unwrap();
 
@@ -843,18 +868,20 @@ async fn extension_injects_system_prompt() {
     let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
     let mut messages = vec![AgentMessage::user("go")];
 
-    run_agent_with_extensions(
-        &provider,
-        &Model::new("fake", "fake"),
-        &mut messages,
-        Arc::new(extensions),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-        None,
-    )
+    run_agent_with_extensions(RunAgentExtensionsParams {
+        run: AgentRun {
+            provider: &provider,
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        extensions: Arc::new(extensions),
+        transform: None,
+    })
     .await
     .unwrap();
 
@@ -904,18 +931,20 @@ async fn run_specs_turn(provider: &FakeProvider, extensions: Arc<ExtensionRegist
     let (events_tx, _events_rx) = mpsc::unbounded_channel();
     let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
     let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
-    run_agent_with_extensions(
-        provider,
-        &Model::new("fake", "fake"),
-        &mut messages,
+    run_agent_with_extensions(RunAgentExtensionsParams {
+        run: AgentRun {
+            provider,
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
         extensions,
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-        None,
-    )
+        transform: None,
+    })
     .await
     .unwrap();
 }
@@ -986,17 +1015,19 @@ async fn same_write_target_runs_serially() {
     let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
     let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
     let mut messages = vec![AgentMessage::user("go")];
-    run_agent(
-        &FakeProvider::new(turns),
-        &Model::new("fake", "fake"),
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &FakeProvider::new(turns),
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
     drop(_steering_tx);
@@ -1044,17 +1075,19 @@ async fn different_write_targets_run_concurrently() {
     let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
     let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
     let mut messages = vec![AgentMessage::user("go")];
-    run_agent(
-        &FakeProvider::new(turns),
-        &Model::new("fake", "fake"),
-        &mut messages,
-        Arc::new(registry),
-        steering_rx,
-        follow_rx,
-        CancellationToken::new(),
-        events_tx,
-        AgentOptions::default(),
-    )
+    run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &FakeProvider::new(turns),
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions::default(),
+        },
+        tools: Arc::new(registry),
+    })
     .await
     .unwrap();
     drop(_steering_tx);

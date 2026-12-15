@@ -176,7 +176,6 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> &str;
 
     /// 发起流式请求并返回统一事件流。
-    #[allow(clippy::too_many_arguments)]
     fn stream<'a>(
         &'a self,
         model: &'a Model,

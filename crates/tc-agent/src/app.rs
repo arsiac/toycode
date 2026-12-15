@@ -16,7 +16,7 @@ use tc_core::{AgentMessage, ContextTransform, ExtensionRegistry, wrap_tool_defin
 use tracing::{debug, info, warn};
 
 use crate::model::{format_model_list, refresh_catalog, runtime_from_choice, select_choice};
-use crate::run_once::run_once;
+use crate::run_once::{RunOnceParams, run_once};
 use crate::run_tui::{NoticeHints, TuiRun, run_tui_mode, run_tui_notice, run_tui_setup};
 use crate::tune::{TuneState, apply_all_overrides, effective_for_config};
 use crate::{RunMode, RunOptions};
@@ -211,8 +211,9 @@ pub(crate) async fn handle_command(
     match name {
         "tune" => {
             let mut state = TuneState::load(Profile::current(), env);
-            let message = crate::tune::apply_text_command(arg, &model.provider, &model.id, &mut state)
-                .map_err(|error| -> Box<dyn Error> { error.into() })?;
+            let message =
+                crate::tune::apply_text_command(arg, &model.provider, &model.id, &mut state)
+                    .map_err(|error| -> Box<dyn Error> { error.into() })?;
             let merged = effective_for_config(config, &state);
             apply_all_overrides(choices, &merged);
             state.save(Profile::current(), env);
@@ -567,16 +568,16 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                     eprintln!("[warning] {line}");
                 }
             }
-            run_once(
+            run_once(RunOnceParams {
                 env,
                 config,
-                &provider,
-                &model,
+                provider: &provider,
+                model: &model,
                 extensions,
                 options,
-                &mut choices,
-                &overrides,
-            )
+                choices: &mut choices,
+                overrides: &overrides,
+            })
             .await
         }
     }
@@ -974,9 +975,17 @@ mod tests {
         );
         assert_eq!(manager.lineage().children_of(&parent_id).len(), 1);
 
-        handle_command("lineage", &config, &env, &provider, &model, &mut choices, &[])
-            .await
-            .unwrap();
+        handle_command(
+            "lineage",
+            &config,
+            &env,
+            &provider,
+            &model,
+            &mut choices,
+            &[],
+        )
+        .await
+        .unwrap();
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
