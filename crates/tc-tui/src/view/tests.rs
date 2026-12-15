@@ -478,6 +478,53 @@ fn remember_skips_adjacent_duplicates() {
     assert_eq!(view.history, vec!["same", "other", "same"]);
 }
 
+#[test]
+fn history_navigation_restores_multiline_draft() {
+    let mut view = ViewState::new("/work", true);
+    view.remember("old");
+    view.set_input("line1\nline2");
+
+    view.history_prev();
+    assert_eq!(view.input_text(), "old");
+    view.history_next();
+    assert_eq!(view.input_text(), "line1\nline2");
+    assert_eq!(view.textarea.lines().len(), 2);
+}
+
+#[test]
+fn history_navigation_round_trips_keep_draft() {
+    let mut view = ViewState::new("/work", true);
+    view.remember("old");
+    view.remember("newer");
+    view.set_input("draft");
+
+    for _ in 0..3 {
+        view.history_prev();
+        assert_eq!(view.input_text(), "newer");
+        view.history_next();
+        assert_eq!(view.input_text(), "draft");
+    }
+    assert_eq!(view.history_index, view.history.len());
+}
+
+#[test]
+fn remember_clears_draft_when_sending_recalled_entry() {
+    let mut view = ViewState::new("/work", true);
+    view.remember("old");
+    view.set_input("draft");
+    view.history_prev();
+    assert_eq!(view.input_text(), "old");
+
+    // 发送召回的历史条目：去重语义保留，旧草稿被清空。
+    view.remember("old");
+    assert_eq!(view.history, vec!["old"]);
+
+    view.set_input("");
+    view.history_prev();
+    view.history_next();
+    assert_eq!(view.input_text(), "");
+}
+
 fn session_info(id: &str, last: u64) -> SessionPreviewInfo {
     SessionPreviewInfo {
         id: id.to_owned(),

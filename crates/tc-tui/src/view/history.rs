@@ -1,7 +1,8 @@
 // 会话历史、滚动与导航。
 
-use super::*;
 use super::entries::entries_from_history;
+use super::*;
+use tracing::debug;
 
 impl ViewState {
     /// 更新运行中排队消息列表。
@@ -142,6 +143,15 @@ impl ViewState {
         if self.history.is_empty() {
             return;
         }
+        // 从当前新行离开时暂存草稿，保证返回时可恢复。
+        if self.history_index == self.history.len() {
+            self.history_draft = Some(self.input_text());
+            debug!(
+                index = self.history_index,
+                len = self.history.len(),
+                "history draft saved"
+            );
+        }
         self.history_index = self.history_index.saturating_sub(1);
         let text = self.history[self.history_index].clone();
         self.set_input(&text);
@@ -149,15 +159,23 @@ impl ViewState {
 
     /// 下一条输入历史。
     pub fn history_next(&mut self) {
-        if self.history.is_empty() {
+        // 已在新行时按 Down 为 no-op，避免清空未发送草稿。
+        if self.history.is_empty() || self.history_index == self.history.len() {
             return;
         }
         self.history_index = (self.history_index + 1).min(self.history.len());
-        let text = self
-            .history
-            .get(self.history_index)
-            .cloned()
-            .unwrap_or_default();
+        let text = if self.history_index == self.history.len() {
+            // 回到当前新行时恢复暂存草稿。
+            let draft = self.history_draft.take().unwrap_or_default();
+            debug!(
+                index = self.history_index,
+                len = self.history.len(),
+                "history draft restored"
+            );
+            draft
+        } else {
+            self.history[self.history_index].clone()
+        };
         self.set_input(&text);
     }
 

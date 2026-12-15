@@ -154,6 +154,8 @@ impl ViewState {
     /// 记录已提交的输入。
     pub fn remember(&mut self, text: impl Into<String>) {
         let text = text.into();
+        // 已提交的输入固化进历史，草稿不再需要。
+        self.history_draft = None;
         // 相邻重复不记录，避免连续发送相同消息时按多次上箭头。
         if self.history.last().is_some_and(|last| last == &text) {
             self.history_index = self.history.len();

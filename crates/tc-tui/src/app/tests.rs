@@ -305,6 +305,84 @@ fn up_down_fall_back_to_history_at_boundaries() {
     assert_eq!(view.input_text(), "");
 }
 
+#[test]
+fn unsent_draft_survives_history_up_down() {
+    let (input_tx, _input_rx) = mpsc::unbounded_channel();
+    let mut view = ViewState::new("/work", true);
+    view.remember("old");
+    view.remember("newer");
+    view.set_input("draft");
+
+    handle_key(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "newer");
+    handle_key(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "old");
+    handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "newer");
+    handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "draft");
+}
+
+#[test]
+fn down_on_new_line_does_not_clear_draft() {
+    let (input_tx, _input_rx) = mpsc::unbounded_channel();
+    let mut view = ViewState::new("/work", true);
+    view.remember("old");
+    view.set_input("draft");
+
+    // 未浏览历史时按 Down 不应清空草稿。
+    handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "draft");
+
+    handle_key(
+        KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "old");
+    handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "draft");
+    // 往返恢复后再按一次 Down 仍保留草稿。
+    handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut view,
+        &input_tx,
+    )
+    .unwrap();
+    assert_eq!(view.input_text(), "draft");
+}
+
 fn ctrl_c_key() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
 }

@@ -133,6 +133,8 @@ pub struct ViewState {
     pub(crate) textarea: TextArea<'static>,
     pub(crate) history: Vec<String>,
     pub(crate) history_index: usize,
+    /// 离开「当前新行」浏览历史时暂存的未发送草稿。
+    pub(crate) history_draft: Option<String>,
     pub(crate) usage: Usage,
     pub(crate) cwd: String,
     pub(crate) active_tools: Option<Vec<String>>,
@@ -198,6 +200,7 @@ impl ViewState {
             textarea: Self::new_textarea(""),
             history: Vec::new(),
             history_index: 0,
+            history_draft: None,
             usage: Usage::default(),
             cwd: cwd.into(),
             active_tools: None,
