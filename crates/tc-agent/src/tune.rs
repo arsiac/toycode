@@ -72,6 +72,15 @@ impl TuneState {
                 }
                 entry.context_window = Some(value);
             }
+            "max_tokens" => {
+                let value: u32 = raw
+                    .parse()
+                    .map_err(|_| "max_tokens must be a positive integer".to_owned())?;
+                if value == 0 {
+                    return Err("max_tokens must be greater than zero".to_owned());
+                }
+                entry.max_tokens = Some(value);
+            }
             "reasoning" => match raw {
                 "true" => entry.reasoning = Some(true),
                 "false" => entry.reasoning = Some(false),
@@ -123,6 +132,7 @@ impl TuneState {
             model: model_id.to_owned(),
             source: OverrideSource::Params,
             context_window: None,
+            max_tokens: None,
             reasoning: None,
             reasoning_effort: None,
         });
@@ -153,6 +163,11 @@ pub(crate) fn field_infos(
             TuneFieldKind::ContextWindow,
             "context_window",
             model.context_window.to_string(),
+        ),
+        (
+            TuneFieldKind::MaxTokens,
+            "max_tokens",
+            model.max_output_tokens.to_string(),
         ),
         (
             TuneFieldKind::Reasoning,
@@ -196,6 +211,7 @@ fn field_source(
 ) -> &'static str {
     let is_set = |item: &ModelOverride| match kind {
         TuneFieldKind::ContextWindow => item.context_window.is_some(),
+        TuneFieldKind::MaxTokens => item.max_tokens.is_some(),
         TuneFieldKind::Reasoning => item.reasoning.is_some(),
         TuneFieldKind::ReasoningEffort => item.reasoning_effort.is_some(),
         TuneFieldKind::Reset => false,
@@ -285,6 +301,7 @@ pub(crate) fn commit(ctx: &mut CommitCtx<'_>) {
         .find(|item| item.provider == ctx.model.provider && item.model.id == ctx.model.id)
     {
         ctx.model.context_window = choice.model.context_window;
+        ctx.model.max_output_tokens = choice.model.max_tokens;
         ctx.model.reasoning = choice.model.reasoning;
         ctx.model.reasoning_effort = choice.model.reasoning_effort.clone();
     }
@@ -293,6 +310,7 @@ pub(crate) fn commit(ctx: &mut CommitCtx<'_>) {
         provider = %ctx.model.provider,
         model = %ctx.model.id,
         context_window = ctx.model.context_window,
+        max_tokens = ctx.model.max_output_tokens,
         reasoning = ctx.model.reasoning,
         reasoning_effort = ?ctx.model.reasoning_effort,
         "tune applied"
@@ -343,6 +361,15 @@ mod tests {
     }
 
     #[test]
+    fn set_accepts_max_tokens_and_rejects_invalid() {
+        let mut state = TuneState::load(Profile::Dev, &env());
+        assert!(state.set("p", "m", "max_tokens", "32768").is_ok());
+        assert_eq!(state.overrides()[0].max_tokens, Some(32768));
+        assert!(state.set("p", "m", "max_tokens", "0").is_err());
+        assert!(state.set("p", "m", "max_tokens", "abc").is_err());
+    }
+
+    #[test]
     fn set_accepts_context_window_below_reserve() {
         let mut state = TuneState::load(Profile::Dev, &env());
         assert!(state.set("p", "m", "context_window", "1024").is_ok());
@@ -386,12 +413,96 @@ mod tests {
     }
 
     #[test]
+    fn field_infos_includes_max_tokens() {
+        let mut model = Model::new("m", "p");
+        model.max_output_tokens = 24576;
+        let fields = field_infos(&model, &[], &[]);
+        let field = fields
+            .iter()
+            .find(|field| field.kind == TuneFieldKind::MaxTokens)
+            .expect("max_tokens field exists");
+        assert_eq!(field.label, "max_tokens");
+        assert_eq!(field.value, "24576");
+        assert_eq!(field.source, "inherited");
+    }
+
+    #[test]
+    fn commit_syncs_max_output_tokens() {
+        use tc_config::ModelEntry;
+
+        let root = std::env::temp_dir().join(format!(
+            "toycode-tune-commit-{}-{}",
+            std::process::id(),
+            "max-tokens"
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let env = Env {
+            cwd: Some(root.clone()),
+            ..Env::default()
+        };
+        let config = Config {
+            defaults: tc_config::DefaultConfig::default(),
+            logging: tc_config::LoggingConfig::default(),
+            session: tc_config::SessionConfig::default(),
+            display: tc_config::DisplayConfig::default(),
+            tools: tc_config::ToolsConfig::default(),
+            overrides: vec![ModelOverride {
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                source: OverrideSource::Config,
+                context_window: None,
+                max_tokens: Some(8192),
+                reasoning: None,
+                reasoning_effort: None,
+            }],
+            providers: std::collections::BTreeMap::new(),
+        };
+        let state = TuneState::load(Profile::Dev, &env);
+        let mut overrides = Vec::new();
+        let base = ModelEntry {
+            id: "m".to_owned(),
+            context_window: 128000,
+            max_tokens: 16384,
+            reasoning: true,
+            reasoning_effort: None,
+        };
+        let mut choices = vec![tc_config::ModelChoice {
+            provider: "p".to_owned(),
+            provider_name: "p".to_owned(),
+            kind: "openai".to_owned(),
+            base_url: "http://x".to_owned(),
+            timeout: 30,
+            api_key: None,
+            default: false,
+            base_model: base.clone(),
+            model: base,
+        }];
+        let mut model = Model::new("m", "p");
+        let (tune_ui_tx, _tune_ui_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        commit(&mut CommitCtx {
+            config: &config,
+            env: &env,
+            profile: Profile::Dev,
+            state: &state,
+            overrides: &mut overrides,
+            choices: &mut choices,
+            model: &mut model,
+            tune_ui_tx: &tune_ui_tx,
+            events_tx: &events_tx,
+        });
+        assert_eq!(model.max_output_tokens, 8192);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn field_source_prefers_params_over_config() {
         let config = ModelOverride {
             provider: "p".to_owned(),
             model: "m".to_owned(),
             source: OverrideSource::Config,
             context_window: Some(100000),
+            max_tokens: Some(16384),
             reasoning: None,
             reasoning_effort: None,
         };
@@ -400,6 +511,7 @@ mod tests {
             model: "m".to_owned(),
             source: OverrideSource::Params,
             context_window: None,
+            max_tokens: None,
             reasoning: Some(false),
             reasoning_effort: Some(String::new()),
         };
@@ -416,6 +528,7 @@ mod tests {
         let base = ModelEntry {
             id: "m".to_owned(),
             context_window: 128000,
+            max_tokens: 16384,
             reasoning: true,
             reasoning_effort: Some("low".to_owned()),
         };
@@ -435,11 +548,13 @@ mod tests {
             model: "m".to_owned(),
             source: OverrideSource::Params,
             context_window: Some(200000),
+            max_tokens: Some(32768),
             reasoning: Some(false),
             reasoning_effort: Some(String::new()),
         };
         apply_all_overrides(&mut choices, &[cmd]);
         assert_eq!(choices[0].model.context_window, 200000);
+        assert_eq!(choices[0].model.max_tokens, 32768);
         assert!(!choices[0].model.reasoning);
         assert_eq!(choices[0].model.reasoning_effort, None);
 
@@ -454,6 +569,7 @@ mod tests {
         let base = ModelEntry {
             id: "late".to_owned(),
             context_window: 128000,
+            max_tokens: 16384,
             reasoning: true,
             reasoning_effort: None,
         };
@@ -474,11 +590,13 @@ mod tests {
             model: "late".to_owned(),
             source: OverrideSource::Config,
             context_window: Some(64000),
+            max_tokens: Some(8192),
             reasoning: None,
             reasoning_effort: None,
         };
         apply_all_overrides(&mut choices, &[config_override]);
         assert_eq!(choices[0].model.context_window, 64000, "override applied");
+        assert_eq!(choices[0].model.max_tokens, 8192, "override applied");
         assert!(choices[0].model.reasoning, "unset field keeps base");
     }
 }

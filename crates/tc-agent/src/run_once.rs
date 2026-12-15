@@ -103,7 +103,7 @@ pub(crate) async fn run_once(
         model = %model.id,
         provider = %model.provider,
         context_window = model.context_window,
-        max_output_tokens = model.max_output_tokens,
+        max_tokens = model.max_output_tokens,
         history = before_len,
         instruction_tokens,
         active_tools = ?extensions.active_tool_names(),

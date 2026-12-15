@@ -69,3 +69,41 @@ async fn streams_text_and_usage_over_http() {
     );
     assert_eq!(events.last(), Some(&StreamEvent::MessageStop));
 }
+
+#[tokio::test]
+async fn model_max_output_tokens_reaches_http_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request).await.unwrap();
+        let text = String::from_utf8_lossy(&request);
+        assert!(
+            text.contains("\"max_completion_tokens\":12345"),
+            "request body: {text}"
+        );
+        let body = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    });
+
+    let provider = OpenAiProvider::new(format!("http://{address}/v1"), "test-key");
+    let mut model = Model::new("test-model", "openai");
+    model.max_output_tokens = 12345;
+    let events: Vec<_> = provider
+        .stream(
+            &model,
+            &[LlmMessage::user("hi")],
+            &[],
+            &RequestOptions::default(),
+            CancellationToken::new(),
+        )
+        .map(|event| event.expect("stream request ok"))
+        .collect()
+        .await;
+    server.await.unwrap();
+    assert!(events.iter().any(|event| matches!(event, StreamEvent::MessageStart { .. })));
+}

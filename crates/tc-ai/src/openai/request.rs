@@ -4,12 +4,21 @@ use serde_json::{Value, json};
 
 use crate::{ContentBlock, LlmMessage, Model, RequestOptions, Role, ToolSpec};
 
+/// 输出 token 上限使用的请求字段名。
+pub(crate) enum TokenField {
+    /// OpenAI 新写法 max_completion_tokens。
+    Completion,
+    /// 兼容端点旧写法 max_tokens。
+    Legacy,
+}
+
 /// 构造 chat/completions 请求体，包含工具、推理等级与流式 usage 选项。
 pub(super) fn build_request(
     model: &Model,
     messages: &[LlmMessage],
     tools: &[ToolSpec],
     options: &RequestOptions,
+    token_field: TokenField,
 ) -> Value {
     let mut serialized = Vec::with_capacity(messages.len());
     for message in messages {
@@ -69,9 +78,12 @@ pub(super) fn build_request(
                 .collect::<Vec<_>>()
         );
     }
-    if let Some(max_tokens) = options.max_tokens {
-        body["max_completion_tokens"] = json!(max_tokens);
-    }
+    let max_tokens = options.max_tokens.unwrap_or(model.max_output_tokens);
+    let key = match token_field {
+        TokenField::Completion => "max_completion_tokens",
+        TokenField::Legacy => "max_tokens",
+    };
+    body[key] = json!(max_tokens);
     if let Some(temperature) = options.temperature {
         body["temperature"] = json!(temperature);
     }
@@ -148,6 +160,7 @@ mod tests {
             &[LlmMessage::user("hi")],
             &[],
             &RequestOptions::default(),
+            TokenField::Completion,
         );
         assert_eq!(body["reasoning_effort"], json!("high"));
 
@@ -157,6 +170,7 @@ mod tests {
             &[LlmMessage::user("hi")],
             &[],
             &RequestOptions::default(),
+            TokenField::Completion,
         );
         assert_eq!(body["reasoning_effort"], json!("none"));
 
@@ -166,6 +180,7 @@ mod tests {
             &[LlmMessage::user("hi")],
             &[],
             &RequestOptions::default(),
+            TokenField::Completion,
         );
         assert!(body.get("reasoning_effort").is_none());
     }
@@ -179,11 +194,56 @@ mod tests {
             description: "read a file".into(),
             parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
         }];
-        let body = build_request(&model, &messages, &tools, &RequestOptions::default());
+        let body = build_request(
+            &model,
+            &messages,
+            &tools,
+            &RequestOptions::default(),
+            TokenField::Completion,
+        );
 
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["stream_options"]["include_usage"], json!(true));
         assert_eq!(body["tools"][0]["function"]["name"], json!("read"));
         assert_eq!(body["messages"][0]["content"], json!("hello"));
+    }
+
+    #[test]
+    fn token_limit_uses_model_default_and_selected_field() {
+        let mut model = Model::new("m", "openai");
+        model.max_output_tokens = 16384;
+
+        let body = build_request(
+            &model,
+            &[LlmMessage::user("hi")],
+            &[],
+            &RequestOptions::default(),
+            TokenField::Completion,
+        );
+        assert_eq!(body["max_completion_tokens"], json!(16384));
+        assert!(body.get("max_tokens").is_none());
+
+        let body = build_request(
+            &model,
+            &[LlmMessage::user("hi")],
+            &[],
+            &RequestOptions::default(),
+            TokenField::Legacy,
+        );
+        assert_eq!(body["max_tokens"], json!(16384));
+        assert!(body.get("max_completion_tokens").is_none());
+
+        let options = RequestOptions {
+            max_tokens: Some(4096),
+            ..RequestOptions::default()
+        };
+        let body = build_request(
+            &model,
+            &[LlmMessage::user("hi")],
+            &[],
+            &options,
+            TokenField::Completion,
+        );
+        assert_eq!(body["max_completion_tokens"], json!(4096));
     }
 }

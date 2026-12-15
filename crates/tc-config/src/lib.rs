@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# toycode configuration
 #
 ## Works when metadata is unavailable.
 # context_window = 128000
+# max_tokens = 16384
 # reasoning = true
 # reasoning_effort = ""
 
@@ -55,6 +56,8 @@ pub const DEFAULT_SHOW_THINKING: bool = true;
 pub const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 300;
 /// 模型默认上下文窗口。
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
+/// 模型默认最大输出 token 数。
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// 模型默认开启思考。
 pub const DEFAULT_REASONING: bool = true;
 
@@ -102,6 +105,8 @@ pub struct ModelEntry {
     pub id: String,
     /// 上下文窗口大小。
     pub context_window: u32,
+    /// 最大输出 token 数。
+    pub max_tokens: u32,
     /// 是否开启思考。
     pub reasoning: bool,
     /// 思考等级，发送到 OpenAI 兼容端点的 reasoning_effort。
@@ -129,6 +134,8 @@ pub struct ModelOverride {
     pub source: OverrideSource,
     /// 上下文窗口大小。
     pub context_window: Option<u32>,
+    /// 最大输出 token 数。
+    pub max_tokens: Option<u32>,
     /// 是否开启思考。
     pub reasoning: Option<bool>,
     /// 思考等级；Some("") 表示显式清空。
@@ -144,6 +151,8 @@ pub struct DefaultConfig {
     pub model: Option<String>,
     /// 默认上下文窗口。
     pub context_window: Option<u32>,
+    /// 默认最大输出 token 数。
+    pub max_tokens: Option<u32>,
     /// 默认是否开启思考。
     pub reasoning: Option<bool>,
     /// 默认思考等级。
@@ -389,6 +398,9 @@ pub enum ConfigError {
     /// 上下文窗口为零。
     #[error("context_window must be greater than zero")]
     InvalidContextWindow,
+    /// 最大输出 token 数为零。
+    #[error("max_tokens must be greater than zero")]
+    InvalidMaxTokens,
 }
 
 /// API Key 来源问题。
@@ -510,6 +522,9 @@ pub fn apply_overrides(overrides: &[ModelOverride], provider: &str, model: &mut 
     {
         if let Some(value) = item.context_window {
             model.context_window = value;
+        }
+        if let Some(value) = item.max_tokens {
+            model.max_tokens = value;
         }
         if let Some(value) = item.reasoning {
             model.reasoning = value;

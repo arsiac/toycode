@@ -164,6 +164,8 @@ pub enum ResumeUi {
 pub enum TuneFieldKind {
     /// 上下文窗口。
     ContextWindow,
+    /// 最大输出 token 数。
+    MaxTokens,
     /// 是否开启思考。
     Reasoning,
     /// 思考等级。

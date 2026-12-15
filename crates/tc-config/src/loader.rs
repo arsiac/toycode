@@ -10,8 +10,9 @@ use tracing::warn;
 use super::paths::{config_dirs, config_file_path, data_dir, resolve_env_file};
 use super::{
     CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS,
-    DEFAULT_LOG_LEVEL, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS,
-    DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig, ModelEntry, ModelOverride,
+    DEFAULT_LOG_LEVEL, DEFAULT_MAX_TOKENS, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING,
+    DEFAULT_SESSION_KEEP_DAYS, DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig,
+    ModelEntry, ModelOverride,
     OverrideSource, PARAMS_FILE, Profile, ProviderEntry, SessionConfig, ToolsConfig,
 };
 
@@ -71,6 +72,7 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
             provider: value.provider,
             model: value.model,
             context_window: value.context_window,
+            max_tokens: value.max_tokens,
             reasoning: value.reasoning,
             reasoning_effort: value.reasoning_effort,
         },
@@ -78,6 +80,9 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
     };
     if defaults.context_window == Some(0) {
         return Err(ConfigError::InvalidContextWindow);
+    }
+    if defaults.max_tokens == Some(0) {
+        return Err(ConfigError::InvalidMaxTokens);
     }
     let logging = match raw.logging {
         Some(value) => LoggingConfig {
@@ -127,12 +132,19 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
             if model.context_window == Some(0) {
                 return Err(ConfigError::InvalidContextWindow);
             }
+            if model.max_tokens == Some(0) {
+                return Err(ConfigError::InvalidMaxTokens);
+            }
             models.push(ModelEntry {
                 id: model.id,
                 context_window: model
                     .context_window
                     .or(defaults.context_window)
                     .unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                max_tokens: model
+                    .max_tokens
+                    .or(defaults.max_tokens)
+                    .unwrap_or(DEFAULT_MAX_TOKENS),
                 reasoning: model
                     .reasoning
                     .or(defaults.reasoning)
@@ -189,7 +201,11 @@ fn parse_overrides(
         if item.context_window == Some(0) {
             return Err(ConfigError::InvalidContextWindow);
         }
+        if item.max_tokens == Some(0) {
+            return Err(ConfigError::InvalidMaxTokens);
+        }
         if item.context_window.is_none()
+            && item.max_tokens.is_none()
             && item.reasoning.is_none()
             && item.reasoning_effort.is_none()
         {
@@ -200,6 +216,7 @@ fn parse_overrides(
             model: item.model,
             source: OverrideSource::Config,
             context_window: item.context_window,
+            max_tokens: item.max_tokens,
             reasoning: item.reasoning,
             reasoning_effort: item.reasoning_effort,
         });
@@ -238,7 +255,12 @@ pub fn load_overrides(profile: Profile, env: &super::Env) -> Vec<ModelOverride> 
             warn!(provider = %item.provider, model = %item.model, "invalid context_window ignored");
             continue;
         }
+        if item.max_tokens == Some(0) {
+            warn!(provider = %item.provider, model = %item.model, "invalid max_tokens ignored");
+            continue;
+        }
         if item.context_window.is_none()
+            && item.max_tokens.is_none()
             && item.reasoning.is_none()
             && item.reasoning_effort.is_none()
         {
@@ -251,6 +273,7 @@ pub fn load_overrides(profile: Profile, env: &super::Env) -> Vec<ModelOverride> 
             model: item.model,
             source: OverrideSource::Params,
             context_window: item.context_window,
+            max_tokens: item.max_tokens,
             reasoning: item.reasoning,
             reasoning_effort: item.reasoning_effort,
         });
@@ -273,6 +296,7 @@ pub fn save_overrides(profile: Profile, env: &super::Env, overrides: &[ModelOver
             provider: item.provider.clone(),
             model: item.model.clone(),
             context_window: item.context_window,
+            max_tokens: item.max_tokens,
             reasoning: item.reasoning,
             reasoning_effort: item.reasoning_effort.clone(),
         })
@@ -354,6 +378,7 @@ struct RawOverride {
     provider: String,
     model: String,
     context_window: Option<u32>,
+    max_tokens: Option<u32>,
     reasoning: Option<bool>,
     reasoning_effort: Option<String>,
 }
@@ -373,6 +398,7 @@ struct RawDefaultConfig {
     provider: Option<String>,
     model: Option<String>,
     context_window: Option<u32>,
+    max_tokens: Option<u32>,
     reasoning: Option<bool>,
     reasoning_effort: Option<String>,
 }
@@ -418,6 +444,7 @@ struct RawProvider {
 struct RawModel {
     id: String,
     context_window: Option<u32>,
+    max_tokens: Option<u32>,
     reasoning: Option<bool>,
     reasoning_effort: Option<String>,
 }
@@ -600,9 +627,11 @@ mod tests {
         let local = &config.providers["local"];
         assert_eq!(local.models.len(), 2);
         assert_eq!(local.models[0].context_window, 131072);
+        assert_eq!(local.models[0].max_tokens, DEFAULT_MAX_TOKENS);
         assert!(local.models[0].reasoning);
         assert_eq!(local.models[0].reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(local.models[1].context_window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(local.models[1].max_tokens, DEFAULT_MAX_TOKENS);
         assert!(local.models[1].reasoning);
         assert_eq!(local.models[1].reasoning_effort, None);
 
@@ -631,6 +660,7 @@ mod tests {
 provider = "local"
 model = "custom"
 context_window = 65536
+max_tokens = 32768
 reasoning = false
 reasoning_effort = "high"
 
@@ -646,6 +676,7 @@ id = "custom"
 [[provider.local.models]]
 id = "explicit"
 context_window = 1024
+max_tokens = 8192
 reasoning = true
 reasoning_effort = "low"
 "#;
@@ -654,14 +685,17 @@ reasoning_effort = "low"
         assert_eq!(config.defaults.provider.as_deref(), Some("local"));
         assert_eq!(config.defaults.model.as_deref(), Some("custom"));
         assert_eq!(config.defaults.context_window, Some(65536));
+        assert_eq!(config.defaults.max_tokens, Some(32768));
         assert_eq!(config.defaults.reasoning, Some(false));
         assert_eq!(config.defaults.reasoning_effort.as_deref(), Some("high"));
 
         let models = &config.providers["local"].models;
         assert_eq!(models[0].context_window, 65536);
+        assert_eq!(models[0].max_tokens, 32768);
         assert!(!models[0].reasoning);
         assert_eq!(models[0].reasoning_effort.as_deref(), Some("high"));
         assert_eq!(models[1].context_window, 1024);
+        assert_eq!(models[1].max_tokens, 8192);
         assert!(models[1].reasoning);
         assert_eq!(models[1].reasoning_effort.as_deref(), Some("low"));
         let _ = fs::remove_dir_all(&root);
@@ -915,6 +949,7 @@ context_window = 0
 provider = "local"
 model = "qwen"
 context_window = 200000
+max_tokens = 16384
 reasoning = false
 reasoning_effort = "low"
 "#);
@@ -926,8 +961,72 @@ reasoning_effort = "low"
         assert_eq!(item.model, "qwen");
         assert_eq!(item.source, OverrideSource::Config);
         assert_eq!(item.context_window, Some(200000));
+        assert_eq!(item.max_tokens, Some(16384));
         assert_eq!(item.reasoning, Some(false));
         assert_eq!(item.reasoning_effort.as_deref(), Some("low"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn max_tokens_only_override_is_accepted() {
+        let root = temp_dir("max-tokens-only-override");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!(r#"
+{MULTI}
+
+[[override]]
+provider = "local"
+model = "qwen"
+max_tokens = 4096
+"#);
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.overrides.len(), 1);
+        assert_eq!(config.overrides[0].max_tokens, Some(4096));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn max_tokens_zero_rejected_in_default_model_and_override() {
+        let root = temp_dir("zero-max-tokens");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), "[default]\nmax_tokens = 0\n").unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::InvalidMaxTokens)
+        ));
+
+        let model_zero = r#"
+[provider.p]
+name = "p"
+base_url = "http://x"
+api_key_env = "K"
+
+[[provider.p.models]]
+id = "m"
+max_tokens = 0
+"#;
+        fs::write(dir.join(CONFIG_FILE), model_zero).unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::InvalidMaxTokens)
+        ));
+
+        let override_zero = format!(r#"
+{MULTI}
+
+[[override]]
+provider = "local"
+model = "qwen"
+max_tokens = 0
+"#);
+        fs::write(dir.join(CONFIG_FILE), override_zero).unwrap();
+        assert!(matches!(
+            load(Profile::Dev, &dev_env(&root)),
+            Err(ConfigError::InvalidMaxTokens)
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -980,6 +1079,7 @@ reasoning = true
             model: "m".to_owned(),
             source: OverrideSource::Params,
             context_window: Some(200000),
+            max_tokens: Some(32768),
             reasoning: Some(true),
             reasoning_effort: Some("high".to_owned()),
         };
@@ -1014,6 +1114,7 @@ model = "m2"
             model: "m".to_owned(),
             source: OverrideSource::Config,
             context_window: Some(100000),
+            max_tokens: Some(16384),
             reasoning: None,
             reasoning_effort: None,
         };
@@ -1022,6 +1123,7 @@ model = "m2"
             model: "m".to_owned(),
             source: OverrideSource::Params,
             context_window: None,
+            max_tokens: None,
             reasoning: Some(false),
             reasoning_effort: Some(String::new()),
         };
@@ -1036,6 +1138,7 @@ model = "m2"
         let base = ModelEntry {
             id: "m".to_owned(),
             context_window: 128000,
+            max_tokens: 16384,
             reasoning: true,
             reasoning_effort: Some("low".to_owned()),
         };
@@ -1044,12 +1147,14 @@ model = "m2"
             model: "m".to_owned(),
             source: OverrideSource::Params,
             context_window: Some(200000),
+            max_tokens: Some(32768),
             reasoning: Some(false),
             reasoning_effort: Some(String::new()),
         };
         let mut model = base.clone();
         crate::apply_overrides(&[cmd], "p", &mut model);
         assert_eq!(model.context_window, 200000);
+        assert_eq!(model.max_tokens, 32768);
         assert!(!model.reasoning);
         assert_eq!(model.reasoning_effort, None);
 
@@ -1062,6 +1167,7 @@ model = "m2"
         ModelEntry {
             id: "m".to_owned(),
             context_window: 128000,
+            max_tokens: 16384,
             reasoning: true,
             reasoning_effort: Some("low".to_owned()),
         }

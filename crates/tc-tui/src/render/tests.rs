@@ -910,6 +910,7 @@ fn tune_hint_renders_at_popup_bottom() {
         model: "p/m".to_owned(),
         fields: vec![
             field(TuneFieldKind::ContextWindow, "context_window", "128000"),
+            field(TuneFieldKind::MaxTokens, "max_tokens", "16384"),
             field(TuneFieldKind::Reasoning, "reasoning", "true"),
             field(TuneFieldKind::ReasoningEffort, "reasoning_effort", "(inherit)"),
             TuneFieldInfo {

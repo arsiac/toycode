@@ -717,12 +717,14 @@ mod tests {
             base_model: tc_config::ModelEntry {
                 id: model.to_owned(),
                 context_window: 8192,
+                max_tokens: 16384,
                 reasoning: false,
                 reasoning_effort: None,
             },
             model: tc_config::ModelEntry {
                 id: model.to_owned(),
                 context_window: 8192,
+                max_tokens: 16384,
                 reasoning: false,
                 reasoning_effort: None,
             },

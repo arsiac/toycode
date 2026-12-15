@@ -50,6 +50,7 @@ pub(super) fn handle_tune_selector_key(
                 if let Some((kind, value)) = selected {
                     command = tune_enter_command(kind, &value);
                     if kind == TuneFieldKind::ContextWindow
+                        || kind == TuneFieldKind::MaxTokens
                         || kind == TuneFieldKind::ReasoningEffort
                     {
                         // 清空缓冲便于直接输入新值；空串提交即清除该项覆盖。
@@ -73,6 +74,7 @@ pub(super) fn handle_tune_selector_key(
 pub(super) fn tune_edit_command(kind: TuneFieldKind, buffer: &str) -> Option<String> {
     let key = match kind {
         TuneFieldKind::ContextWindow => "context_window",
+        TuneFieldKind::MaxTokens => "max_tokens",
         TuneFieldKind::ReasoningEffort => "reasoning_effort",
         _ => return None,
     };

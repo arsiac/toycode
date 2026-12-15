@@ -32,6 +32,7 @@ fn discovered_choice(
     let model = tc_config::ModelEntry {
         id: item.id,
         context_window,
+        max_tokens: defaults.max_tokens.unwrap_or(tc_config::DEFAULT_MAX_TOKENS),
         reasoning,
         reasoning_effort: item
             .reasoning_effort
@@ -201,13 +202,14 @@ pub(crate) fn runtime_from_choice(
         .clone()
         .ok_or_else(|| tc_config::ModelChoiceError::ApiKeyMissing(choice.provider.clone()))?;
     let provider = OpenAiProvider::with_timeout(choice.base_url.clone(), api_key, choice.timeout);
-    let model = Model::with_options(
+    let mut model = Model::with_options(
         choice.model.id.clone(),
         choice.provider.clone(),
         choice.model.context_window,
         choice.model.reasoning,
         choice.model.reasoning_effort.clone(),
     );
+    model.max_output_tokens = choice.model.max_tokens;
     Ok((provider, model))
 }
 
@@ -290,6 +292,7 @@ fn log_model_switched(model: &Model) {
         provider = %model.provider,
         model = %model.id,
         context_window = model.context_window,
+        max_tokens = model.max_output_tokens,
         reasoning = model.reasoning,
         reasoning_effort = ?model.reasoning_effort,
         "model switched"
@@ -497,12 +500,14 @@ mod tests {
             base_model: tc_config::ModelEntry {
                 id: model.to_owned(),
                 context_window: 8192,
+                max_tokens: 16384,
                 reasoning: false,
                 reasoning_effort: None,
             },
             model: tc_config::ModelEntry {
                 id: model.to_owned(),
                 context_window: 8192,
+                max_tokens: 16384,
                 reasoning: false,
                 reasoning_effort: None,
             },
@@ -539,6 +544,7 @@ mod tests {
         assert_eq!(model.id, "a");
         assert_eq!(model.provider, "local");
         assert_eq!(model.context_window, 8192);
+        assert_eq!(model.max_output_tokens, 16384);
 
         let no_key = test_choice("local", "a", None);
         assert!(matches!(
@@ -570,6 +576,7 @@ mod tests {
             provider: None,
             model: Some("discovered".to_owned()),
             context_window: Some(65536),
+            max_tokens: Some(32768),
             reasoning: Some(true),
             reasoning_effort: Some("high".to_owned()),
         };
@@ -583,6 +590,7 @@ mod tests {
         };
         let choice = discovered_choice("p", &entry, Some("key".to_owned()), item, &defaults);
         assert_eq!(choice.model.context_window, 65536);
+        assert_eq!(choice.model.max_tokens, 32768);
         assert!(choice.model.reasoning);
         assert_eq!(choice.model.reasoning_effort.as_deref(), Some("high"));
         assert!(choice.default);

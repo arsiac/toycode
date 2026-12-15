@@ -537,6 +537,12 @@ fn tune_fields() -> Vec<crate::TuneFieldInfo> {
             source: "inherited".to_owned(),
         },
         crate::TuneFieldInfo {
+            kind: TuneFieldKind::MaxTokens,
+            label: "max_tokens".to_owned(),
+            value: "16384".to_owned(),
+            source: "inherited".to_owned(),
+        },
+        crate::TuneFieldInfo {
             kind: TuneFieldKind::Reasoning,
             label: "reasoning".to_owned(),
             value: "true".to_owned(),
@@ -568,7 +574,8 @@ fn tune_selector_navigates_and_toggles_boolean() {
     assert!(view.tune_selector.is_some());
 
     handle_key(KeyEvent::from(KeyCode::Down), &mut view, &input_tx).unwrap();
-    assert_eq!(view.tune_selector.as_ref().unwrap().selected, 1);
+    handle_key(KeyEvent::from(KeyCode::Down), &mut view, &input_tx).unwrap();
+    assert_eq!(view.tune_selector.as_ref().unwrap().selected, 2);
     handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
     assert!(matches!(
         input_rx.try_recv().unwrap(),
@@ -606,6 +613,30 @@ fn tune_selector_edits_numeric_field() {
         UiInput::Command(command) if command == "tune-set context_window=200000"
     ));
     assert_eq!(view.tune_selector.as_ref().unwrap().editing, None);
+}
+
+#[test]
+fn tune_selector_edits_max_tokens() {
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let mut view = ViewState::new("/work", true);
+    view.apply_tune_ui(TuneUi::Open {
+        model: "p/m".to_owned(),
+        fields: tune_fields(),
+    });
+    handle_key(KeyEvent::from(KeyCode::Down), &mut view, &input_tx).unwrap();
+    handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+    assert_eq!(
+        view.tune_selector.as_ref().unwrap().editing,
+        Some(TuneFieldKind::MaxTokens)
+    );
+    for ch in "32768".chars() {
+        handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut view, &input_tx).unwrap();
+    }
+    handle_key(KeyEvent::from(KeyCode::Enter), &mut view, &input_tx).unwrap();
+    assert!(matches!(
+        input_rx.try_recv().unwrap(),
+        UiInput::Command(command) if command == "tune-set max_tokens=32768"
+    ));
 }
 
 #[test]

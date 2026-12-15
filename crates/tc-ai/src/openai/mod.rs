@@ -20,7 +20,7 @@ mod sse;
 
 pub use sse::parse_sse;
 
-use request::build_request;
+use request::{TokenField, build_request};
 
 /// 默认请求超时秒数。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -38,6 +38,69 @@ fn clip_response(text: &str) -> String {
         clipped.push_str("...");
     }
     clipped
+}
+
+/// 判断 HTTP 错误是否明确表示端点不支持 max_completion_tokens。
+// best-effort 启发式：仅覆盖带字段名的 OpenAI 风格英文错误体。
+fn should_fallback_to_max_tokens(status: u16, body: &str) -> bool {
+    if !(400..500).contains(&status) || matches!(status, 401 | 403 | 429) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains("max_completion_tokens") {
+        return false;
+    }
+    const UNSUPPORTED_MARKERS: &[&str] = &[
+        "unrecognized",
+        "unknown",
+        "unsupported",
+        "not supported",
+        "not recognized",
+        "unknown parameter",
+        "unexpected argument",
+        "extra inputs",
+        "additional properties",
+    ];
+    UNSUPPORTED_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// 发送一次 chat/completions 请求并做状态码检查。
+async fn send_chat(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    timeout: Duration,
+    body: &Value,
+    model: &str,
+) -> Result<reqwest::Response> {
+    debug!(model = %model, url = %url, "stream request");
+    let response = client
+        .post(url)
+        .bearer_auth(api_key)
+        .json(body)
+        .timeout(timeout)
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        warn!(
+            model = %model,
+            url = %url,
+            status = status.as_u16(),
+            body = %clip_response(&text),
+            "provider returned error status"
+        );
+        Err(Error::Api {
+            status: status.as_u16(),
+            body: text,
+        })
+    } else {
+        debug!(model = %model, status = status.as_u16(), "stream response ok");
+        Ok(response)
+    }
 }
 
 /// OpenAI 兼容 HTTP Provider。
@@ -209,7 +272,8 @@ impl Provider for OpenAiProvider {
         let api_key = self.api_key.clone();
         let client = self.client.clone();
         let timeout = Duration::from_secs(self.timeout_secs);
-        let body = build_request(model, messages, tools, options);
+        let body = build_request(model, messages, tools, options, TokenField::Completion);
+        let fallback_body = build_request(model, messages, tools, options, TokenField::Legacy);
         let request_model = model_label.clone();
         let request_url = url.clone();
 
@@ -217,31 +281,46 @@ impl Provider for OpenAiProvider {
         // 把请求 future 移入流内再 await，可避免 response 被 text() 消费后
         // 又调用 bytes_stream() 的借用冲突，同时不缓冲整个响应体。
         let request = async move {
-            debug!(model = %request_model, url = %request_url, "stream request");
-            let response = client
-                .post(&request_url)
-                .bearer_auth(&api_key)
-                .json(&body)
-                .timeout(timeout)
-                .send()
-                .await?;
-            let status = response.status();
-            if !status.is_success() {
-                let text = response.text().await.unwrap_or_default();
-                warn!(
-                    model = %request_model,
-                    url = %request_url,
-                    status = status.as_u16(),
-                    body = %clip_response(&text),
-                    "provider returned error status"
-                );
-                Err(Error::Api {
-                    status: status.as_u16(),
-                    body: text,
-                })
-            } else {
-                debug!(model = %request_model, status = status.as_u16(), "stream response ok");
-                Ok::<_, Error>(response)
+            match send_chat(
+                &client,
+                &request_url,
+                &api_key,
+                timeout,
+                &body,
+                &request_model,
+            )
+            .await
+            {
+                Ok(response) => Ok(response),
+                Err(Error::Api { status, body: error_body })
+                    if should_fallback_to_max_tokens(status, &error_body) =>
+                {
+                    debug!(
+                        model = %request_model,
+                        status = status,
+                        "max_completion_tokens unsupported, retrying with max_tokens"
+                    );
+                    send_chat(
+                        &client,
+                        &request_url,
+                        &api_key,
+                        timeout,
+                        &fallback_body,
+                        &request_model,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    if let Error::Api { status, body: text } = &error {
+                        debug!(
+                            model = %request_model,
+                            status = *status,
+                            body = %clip_response(text),
+                            "no max_tokens fallback, returning provider error"
+                        );
+                    }
+                    Err(error)
+                }
             }
         };
 
@@ -312,5 +391,105 @@ mod tests {
         assert_eq!(models[0].context_window, 8192);
         assert!(models[0].reasoning);
         assert_eq!(models[0].reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn fallback_detection_requires_field_name_and_unsupported_wording() {
+        let supported = [
+            (400, "unrecognized request argument supplied: max_completion_tokens"),
+            (400, "{\"error\":\"Unknown parameter: max_completion_tokens\"}"),
+            (400, "max_completion_tokens is not supported"),
+            (400, "Extra inputs are not permitted: max_completion_tokens"),
+            (422, "unexpected argument max_completion_tokens"),
+        ];
+        for (status, body) in supported {
+            assert!(
+                should_fallback_to_max_tokens(status, body),
+                "expected fallback for {status} {body}"
+            );
+        }
+
+        let not_supported = [
+            (400, "max_completion_tokens must be positive"),
+            (400, "max_tokens is not supported"),
+            (400, "bad request"),
+            (401, "unrecognized argument max_completion_tokens"),
+            (403, "unrecognized argument max_completion_tokens"),
+            (429, "unrecognized argument max_completion_tokens"),
+            (500, "unrecognized argument max_completion_tokens"),
+            (400, "unrecognized argument"),
+        ];
+        for (status, body) in not_supported {
+            assert!(
+                !should_fallback_to_max_tokens(status, body),
+                "unexpected fallback for {status} {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_falls_back_to_max_tokens_when_endpoint_rejects_completion_field() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let first = String::from_utf8_lossy(&request);
+            assert!(first.contains("max_completion_tokens"), "first body: {first}");
+            assert!(!first.contains("\"max_tokens\""), "first body: {first}");
+            let error = r#"{"error":{"message":"Unrecognized request argument supplied: max_completion_tokens"}}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                error.len(),
+                error
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            drop(socket);
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let second = String::from_utf8_lossy(&request);
+            assert!(second.contains("\"max_tokens\""), "second body: {second}");
+            assert!(!second.contains("max_completion_tokens"), "second body: {second}");
+            let chunk = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}
+
+data: [DONE]
+
+"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let provider = OpenAiProvider::new(format!("http://{addr}/v1"), "key");
+        let model = Model::new("m", "openai");
+        let events: Vec<_> = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &RequestOptions::default(),
+                CancellationToken::new(),
+            )
+            .filter_map(|event| async move { event.ok() })
+            .collect()
+            .await;
+        server.await.unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::StreamEvent::ContentBlockDelta {
+                    delta: crate::ContentDelta::Text { text },
+                    ..
+                } if text == "hi"
+            )),
+            "events: {events:?}"
+        );
     }
 }
