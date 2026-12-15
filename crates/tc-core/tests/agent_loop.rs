@@ -13,10 +13,10 @@ use tc_ai::{
     StopReason, StreamEvent, ToolSpec, Usage,
 };
 use tc_core::{
-    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentTool, ExecutionMode,
-    Extension, ExtensionApi, ExtensionRegistry, HookEvent, RunAgentExtensionsParams,
+    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentRunOutcome, AgentTool,
+    ExecutionMode, Extension, ExtensionApi, ExtensionRegistry, HookEvent, RunAgentExtensionsParams,
     RunAgentParams, Semantics, ToolRegistry, ToolResult, normalize_write_target, run_agent,
-    run_agent_with_extensions,
+    run_agent_with_extensions, turn_limit_reached,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1098,4 +1098,168 @@ async fn different_write_targets_run_concurrently() {
         2,
         "calls to different targets should run concurrently"
     );
+}
+
+#[test]
+fn turn_limit_helper_handles_zero_and_boundary() {
+    assert!(!turn_limit_reached(0, 0));
+    assert!(turn_limit_reached(200, 200));
+    assert!(!turn_limit_reached(200, 0));
+}
+
+#[test]
+fn default_options_allow_200_turns() {
+    let options = AgentOptions::default();
+    assert_eq!(options.max_turns, 200);
+    assert_eq!(options.max_truncation_retries, 2);
+    let json = serde_json::to_value(&options).unwrap();
+    assert_eq!(json["max_turns"], 200);
+}
+
+fn echo_turn(index: usize) -> Vec<StreamEvent> {
+    assistant_turn(
+        tool_call(0, &format!("c{index}"), "echo", json!({})),
+        StopReason::ToolUse,
+    )
+}
+
+fn echo_registry() -> Arc<ToolRegistry> {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(FakeTool {
+        name: "echo",
+        mode: ExecutionMode::Sequential,
+        delay: Duration::ZERO,
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    Arc::new(registry)
+}
+
+fn collect_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn max_turns_emits_turn_limit_reached_and_stops() {
+    let turns = (0..4).map(echo_turn).collect();
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+    let outcome: AgentRunOutcome = run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &FakeProvider::new(turns),
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions {
+                max_turns: 3,
+                max_truncation_retries: 2,
+            },
+        },
+        tools: echo_registry(),
+    })
+    .await
+    .unwrap();
+    drop(_steering_tx);
+    drop(_follow_tx);
+
+    assert_eq!(outcome.reason, AgentEndReason::MaxTurns);
+    assert_eq!(outcome.turns_executed, 3);
+    let events = collect_events(&mut events_rx);
+    assert_eq!(end_reason(&events), Some(AgentEndReason::MaxTurns));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnLimitReached {
+            turns_executed: 3,
+            max_turns: 3,
+        }
+    )));
+}
+
+#[tokio::test]
+async fn zero_max_turns_never_stops_on_turn_limit() {
+    let mut turns: Vec<Vec<StreamEvent>> = (0..25).map(echo_turn).collect();
+    turns.push(text_turn("done"));
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+    let outcome = run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &FakeProvider::new(turns),
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions {
+                max_turns: 0,
+                max_truncation_retries: 2,
+            },
+        },
+        tools: echo_registry(),
+    })
+    .await
+    .unwrap();
+    drop(_steering_tx);
+    drop(_follow_tx);
+
+    assert_eq!(outcome.reason, AgentEndReason::Completed);
+    assert_eq!(outcome.turns_executed, 26);
+    let events = collect_events(&mut events_rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnLimitReached { .. }))
+    );
+}
+
+#[tokio::test]
+async fn follow_up_message_survives_turn_limit_boundary() {
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (follow_tx, follow_rx) = mpsc::unbounded_channel();
+    follow_tx.send("continue please".to_owned()).unwrap();
+    // 第 1 轮为纯文本回复，恰好落在 max_turns；第二轮无预设事件，自然完成。
+    let turns = vec![text_turn("first")];
+    let mut messages = vec![AgentMessage::user("go")];
+    let outcome = run_agent(RunAgentParams {
+        run: AgentRun {
+            provider: &FakeProvider::new(turns),
+            model: &Model::new("fake", "fake"),
+            messages: &mut messages,
+            steering: steering_rx,
+            follow_up: follow_rx,
+            cancel: CancellationToken::new(),
+            events: events_tx,
+            options: AgentOptions {
+                max_turns: 1,
+                max_truncation_retries: 2,
+            },
+        },
+        tools: echo_registry(),
+    })
+    .await
+    .unwrap();
+    drop(_steering_tx);
+    drop(follow_tx);
+
+    assert_eq!(outcome.reason, AgentEndReason::Completed);
+    let events = collect_events(&mut events_rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnLimitReached { .. }))
+    );
+    assert!(messages.iter().any(
+        |message| matches!(message, AgentMessage::User { text } if text == "continue please")
+    ));
 }

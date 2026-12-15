@@ -3,8 +3,8 @@
 use std::io;
 use std::io::Write;
 
-use tc_core::AgentEvent;
 use tc_core::model::Usage;
+use tc_core::{AgentEvent, StopNotice, stop_notice_text};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
@@ -41,6 +41,21 @@ pub async fn print_text_events(events: &mut mpsc::UnboundedReceiver<AgentEvent>)
             }
             AgentEvent::TurnEnd { stop_reason } => eprintln!("[turn end: {stop_reason:?}]"),
             AgentEvent::AgentEnd { reason } => eprintln!("[agent] end: {reason:?}"),
+            AgentEvent::TurnLimitReached {
+                turns_executed,
+                max_turns,
+            } => {
+                let notice = StopNotice::TurnLimit {
+                    turns_executed,
+                    max_turns,
+                };
+                eprintln!(
+                    "[warning] {} Continue with a new message or run /compact.",
+                    stop_notice_text(&notice)
+                );
+            }
+            AgentEvent::ContextLimitFailed { reason } => eprintln!("[error] {reason}"),
+            AgentEvent::CompactionFailed { reason } => eprintln!("[error] {reason}"),
             AgentEvent::AgentSettled => {
                 eprintln!(
                     "\n[usage] input={} output={} cache_read={} cache_write={} total={}",

@@ -447,6 +447,7 @@ mod tests {
             ..Env::default()
         };
         let config = Config {
+            agent: tc_config::AgentConfig::default(),
             defaults: tc_config::DefaultConfig::default(),
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),

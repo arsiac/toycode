@@ -13,13 +13,27 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     AgentEndReason, AgentEvent, AgentMessage, AgentTool, ExecutionMode, ExtensionRegistry,
     HookContext, HookDecision, HookEvent, ToolCall, ToolRegistry, ToolResult, ToolUpdate,
     convert_to_llm,
 };
+
+/// 判断是否已达到轮次上限；上限为 0 时永不触顶。
+pub fn turn_limit_reached(turn: usize, max_turns: usize) -> bool {
+    max_turns > 0 && turn >= max_turns
+}
+
+/// 一次运行的结束结果，供入口生成 stop_notice 而不依赖事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentRunOutcome {
+    /// 结束原因。
+    pub reason: AgentEndReason,
+    /// 已执行的轮次数，与 TurnLimitReached.turns_executed 同源。
+    pub turns_executed: usize,
+}
 
 /// Agent 循环错误。
 #[derive(Debug, Error)]
@@ -33,9 +47,9 @@ pub enum AgentError {
 pub type ContextTransform = Arc<dyn Fn(&[AgentMessage]) -> Vec<AgentMessage> + Send + Sync>;
 
 /// 循环的可调参数。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentOptions {
-    /// 最大轮次数。
+    /// 最大轮次数；0 表示不限制。
     pub max_turns: usize,
     /// 连续截断重试上限。
     pub max_truncation_retries: usize,
@@ -44,7 +58,7 @@ pub struct AgentOptions {
 impl Default for AgentOptions {
     fn default() -> Self {
         Self {
-            max_turns: 20,
+            max_turns: 200,
             max_truncation_retries: 2,
         }
     }
@@ -112,6 +126,18 @@ impl BlockState {
 
 fn emit(events: &mpsc::UnboundedSender<AgentEvent>, event: AgentEvent) {
     let _ = events.send(event);
+}
+
+/// 触顶时写 warn 日志并发事件，保证可日志检索且不依赖 UI。
+fn announce_turn_limit(events: &mpsc::UnboundedSender<AgentEvent>, turn: usize, max_turns: usize) {
+    warn!(turn, max_turns, "agent stopped at turn limit");
+    emit(
+        events,
+        AgentEvent::TurnLimitReached {
+            turns_executed: turn,
+            max_turns,
+        },
+    );
 }
 
 fn extract_calls(content: &[ContentBlock]) -> Vec<ToolCall> {
@@ -361,7 +387,7 @@ pub struct RunAgentExtensionsParams<'a> {
 }
 
 /// 运行一次完整 Agent 循环。
-pub async fn run_agent(params: RunAgentParams<'_>) -> Result<(), AgentError> {
+pub async fn run_agent(params: RunAgentParams<'_>) -> Result<AgentRunOutcome, AgentError> {
     let RunAgentParams { run, tools } = params;
     run_agent_with_transform(RunAgentTransformParams {
         run,
@@ -374,7 +400,7 @@ pub async fn run_agent(params: RunAgentParams<'_>) -> Result<(), AgentError> {
 /// 运行一次带上下文变换的 Agent 循环。
 pub async fn run_agent_with_transform(
     params: RunAgentTransformParams<'_>,
-) -> Result<(), AgentError> {
+) -> Result<AgentRunOutcome, AgentError> {
     let RunAgentTransformParams {
         run,
         tools,
@@ -392,7 +418,7 @@ pub async fn run_agent_with_transform(
 /// 运行一次带扩展的 Agent 循环。
 pub async fn run_agent_with_extensions(
     params: RunAgentExtensionsParams<'_>,
-) -> Result<(), AgentError> {
+) -> Result<AgentRunOutcome, AgentError> {
     let RunAgentExtensionsParams {
         run:
             AgentRun {
@@ -569,10 +595,6 @@ pub async fn run_agent_with_extensions(
         if calls.is_empty() {
             if let Ok(text) = follow_up.try_recv() {
                 messages.push(AgentMessage::user(text));
-                if turn >= options.max_turns {
-                    reason = AgentEndReason::MaxTurns;
-                    break 'agent;
-                }
                 continue;
             }
             reason = AgentEndReason::Completed;
@@ -610,8 +632,9 @@ pub async fn run_agent_with_extensions(
                 reason = AgentEndReason::Error;
                 break 'agent;
             }
-            if turn >= options.max_turns {
+            if turn_limit_reached(turn, options.max_turns) {
                 reason = AgentEndReason::MaxTurns;
+                announce_turn_limit(&events, turn, options.max_turns);
                 break 'agent;
             }
             continue;
@@ -632,8 +655,9 @@ pub async fn run_agent_with_extensions(
             reason = AgentEndReason::Cancelled;
             break 'agent;
         }
-        if turn >= options.max_turns {
+        if turn_limit_reached(turn, options.max_turns) {
             reason = AgentEndReason::MaxTurns;
+            announce_turn_limit(&events, turn, options.max_turns);
             break 'agent;
         }
     }
@@ -643,5 +667,8 @@ pub async fn run_agent_with_extensions(
     let _ = extensions.run_hooks(HookEvent::AgentEnd, &mut hook_context);
     emit(&events, AgentEvent::AgentBeforeSettle);
     emit(&events, AgentEvent::AgentSettled);
-    Ok(())
+    Ok(AgentRunOutcome {
+        reason,
+        turns_executed: turn,
+    })
 }

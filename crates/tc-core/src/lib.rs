@@ -7,10 +7,11 @@ pub mod message;
 pub mod tool;
 
 pub use agent_loop::{
-    AgentError, AgentOptions, AgentRun, ContextTransform, RunAgentExtensionsParams, RunAgentParams,
-    RunAgentTransformParams, run_agent, run_agent_with_extensions, run_agent_with_transform,
+    AgentError, AgentOptions, AgentRun, AgentRunOutcome, ContextTransform,
+    RunAgentExtensionsParams, RunAgentParams, RunAgentTransformParams, run_agent,
+    run_agent_with_extensions, run_agent_with_transform, turn_limit_reached,
 };
-pub use event::{AgentEndReason, AgentEvent};
+pub use event::{AgentEndReason, AgentEvent, StopNotice, stop_notice_text};
 pub use extension::{
     CommandContext, CommandHandler, Extension, ExtensionApi, ExtensionRegistry, HookChain,
     HookContext, HookDecision, HookEvent, HookHandler, Semantics,

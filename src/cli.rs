@@ -54,6 +54,13 @@ struct RawCli {
     /// 进入计划模式，仅保留只读工具。
     #[arg(long, help = "Enable plan mode with read-only tools")]
     plan: bool,
+    /// Agent 最大轮次数，0 表示不限制。
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Max agent turns; 0 means unlimited (overrides configuration)"
+    )]
+    max_turns: Option<usize>,
 }
 
 /// 解析后的命令行参数。
@@ -71,6 +78,8 @@ pub struct Cli {
     pub plan: bool,
     /// 是否续接最近会话。
     pub continue_session: bool,
+    /// 最大轮次数；None 表示回退到配置值。
+    pub max_turns: Option<usize>,
 }
 
 impl From<RawCli> for Cli {
@@ -86,6 +95,7 @@ impl From<RawCli> for Cli {
             model: raw.model,
             plan: raw.plan,
             continue_session: raw.continue_session,
+            max_turns: raw.max_turns,
         }
     }
 }
@@ -103,6 +113,7 @@ impl From<Cli> for RunOptions {
             model: cli.model,
             plan: cli.plan,
             continue_session: cli.continue_session,
+            max_turns: cli.max_turns,
         }
     }
 }
@@ -206,6 +217,16 @@ mod tests {
     fn version_flag_is_handled_by_clap() {
         let error = try_parse_cli(["--version"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn max_turns_overrides_configuration() {
+        let cli = parse_args_from(["--max-turns", "7", "hi"]).unwrap();
+        assert_eq!(cli.max_turns, Some(7));
+        let cli = parse_args_from(["--max-turns=0", "hi"]).unwrap();
+        assert_eq!(cli.max_turns, Some(0));
+        assert_eq!(parse_args_from(["hi"]).unwrap().max_turns, None);
+        assert!(parse_args_from(["--max-turns", "-1", "hi"]).is_err());
     }
 
     #[test]

@@ -450,6 +450,7 @@ mod tests {
             },
         );
         Config {
+            agent: tc_config::AgentConfig::default(),
             defaults: DefaultConfig::default(),
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),
@@ -672,6 +673,7 @@ mod tests {
         let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let config = Config {
+            agent: tc_config::AgentConfig::default(),
             defaults: tc_config::DefaultConfig::default(),
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),

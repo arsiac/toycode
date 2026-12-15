@@ -1,5 +1,7 @@
 // 后台压缩摘要的生成与回写。
 
+use std::sync::RwLock;
+
 use super::*;
 
 /// 后台生成压缩摘要：只拿会话快照，不持有 `&mut session`。
@@ -30,13 +32,17 @@ pub(super) fn apply_compact_summary(
     manager: &mut SessionManager,
     events: &mpsc::UnboundedSender<AgentEvent>,
     hint: &mpsc::UnboundedSender<String>,
+    guard: &mut CompactionGuard,
+    summary_lock: &Arc<RwLock<Option<AgentMessage>>>,
 ) {
     match result {
         Ok(summary) => {
-            session.append(AgentMessage::system(format!(
-                "{}{summary}",
-                crate::compact::SUMMARY_PREFIX
-            )));
+            let stored = format!("{}{summary}", crate::compact::SUMMARY_PREFIX);
+            session.append(AgentMessage::system(stored.clone()));
+            // 刷新摘要 RwLock，使 transform 与硬阈值重估使用新摘要。
+            *summary_lock.write().expect("summary lock poisoned") =
+                Some(AgentMessage::system(stored));
+            guard.last_compacted_len = session.context().len();
             let _ = events.send(AgentEvent::Compacted {
                 summary: summary.clone(),
             });
@@ -50,11 +56,19 @@ pub(super) fn apply_compact_summary(
                     let _ = hint.send("Compaction summary saved".to_owned());
                 }
                 Err(error) => {
+                    error!(reason = %error, "compaction failed");
+                    let _ = events.send(AgentEvent::CompactionFailed {
+                        reason: error.to_string(),
+                    });
                     let _ = hint.send(format!("Failed to save compaction: {error}"));
                 }
             }
         }
         Err(error) => {
+            error!(reason = %error, "compaction failed");
+            let _ = events.send(AgentEvent::CompactionFailed {
+                reason: error.clone(),
+            });
             let _ = hint.send(format!("Compaction failed: {error}"));
         }
     }

@@ -1,5 +1,7 @@
 // Agent 事件到视图状态的折算。
 
+use tc_core::{AgentEndReason, StopNotice, stop_notice_text};
+
 use super::*;
 
 impl ViewState {
@@ -93,7 +95,12 @@ impl ViewState {
                 }
             }
             AgentEvent::TurnEnd { .. } => {}
-            AgentEvent::AgentEnd { reason } => self.status = format!("ended: {reason:?}"),
+            AgentEvent::AgentEnd { reason } => {
+                self.status = match reason {
+                    AgentEndReason::MaxTurns => "stopped at turn limit".to_owned(),
+                    _ => format!("ended: {reason:?}"),
+                }
+            }
             AgentEvent::AgentBeforeSettle => {}
             AgentEvent::AgentSettled => self.status.clear(),
             AgentEvent::Compacted { summary } => {
@@ -112,6 +119,21 @@ impl ViewState {
             } => {
                 info!(%child_id, %parent_id, "session forked");
             }
+            AgentEvent::TurnLimitReached {
+                turns_executed,
+                max_turns,
+            } => {
+                let notice = StopNotice::TurnLimit {
+                    turns_executed,
+                    max_turns,
+                };
+                self.push_error(format!(
+                    "{} Continue with a new message or run /compact.",
+                    stop_notice_text(&notice)
+                ));
+            }
+            AgentEvent::ContextLimitFailed { reason } => self.push_error(reason),
+            AgentEvent::CompactionFailed { reason } => self.push_error(reason),
         }
     }
 }

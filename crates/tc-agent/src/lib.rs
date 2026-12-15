@@ -17,6 +17,20 @@ pub mod tune;
 
 pub use app::run;
 
+/// 非交互模式因停止原因返回的错误，Display 文案供 main 打印。
+#[derive(Debug, thiserror::Error)]
+pub enum RunStoppedError {
+    /// 达到轮次上限。
+    #[error("{0}")]
+    TurnLimit(String),
+    /// 上下文硬阈值失败。
+    #[error("{0}")]
+    ContextLimit(String),
+    /// 截断重试耗尽等错误。
+    #[error("{0}")]
+    Error(String),
+}
+
 /// 输出模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -43,4 +57,6 @@ pub struct RunOptions {
     pub plan: bool,
     /// 是否续接最近会话。
     pub continue_session: bool,
+    /// 最大轮次数；None 表示回退到配置值，0 表示无限。
+    pub max_turns: Option<usize>,
 }

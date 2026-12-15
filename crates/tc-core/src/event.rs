@@ -19,6 +19,42 @@ pub enum AgentEndReason {
     Error,
 }
 
+/// 运行停止原因，用于会话说明与退出码判断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopNotice {
+    /// 达到轮次上限。
+    TurnLimit {
+        /// 已执行的轮次数（1-based）。
+        turns_executed: usize,
+        /// 配置的轮次上限。
+        max_turns: usize,
+    },
+    /// 上下文硬阈值失败，轮次字段承接被覆盖的 TurnLimit。
+    ContextLimit {
+        /// 已执行的轮次数（1-based）。
+        turns_executed: usize,
+        /// 配置的轮次上限。
+        max_turns: usize,
+    },
+    /// 截断重试耗尽等错误。
+    Error,
+}
+
+/// StopNotice 转英文基础文案，供会话说明、退出码错误与 TUI 共用。
+pub fn stop_notice_text(notice: &StopNotice) -> String {
+    match notice {
+        StopNotice::TurnLimit {
+            turns_executed,
+            max_turns,
+        } => format!("Agent stopped after {turns_executed} turns (limit {max_turns})."),
+        StopNotice::ContextLimit {
+            turns_executed,
+            max_turns,
+        } => format!("Context limit reached after {turns_executed} turns (limit {max_turns})."),
+        StopNotice::Error => "Agent stopped after truncation retries were exhausted.".to_owned(),
+    }
+}
+
 /// Agent 广播的事件。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum AgentEvent {
@@ -117,6 +153,23 @@ pub enum AgentEvent {
         /// 血缘写入失败的错误文本；成功为 None。
         lineage_error: Option<String>,
     },
+    /// 达到轮次上限。
+    TurnLimitReached {
+        /// 已执行的轮次数（1-based）。
+        turns_executed: usize,
+        /// 配置的轮次上限。
+        max_turns: usize,
+    },
+    /// 自动收尾的上下文硬阈值失败，作为本次运行的终态提示。
+    ContextLimitFailed {
+        /// 英文失败原因。
+        reason: String,
+    },
+    /// 压缩失败但不结束运行，例如手动 /compact 失败。
+    CompactionFailed {
+        /// 英文失败原因。
+        reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -158,6 +211,54 @@ mod tests {
                 "fork_node_id": "n",
                 "lineage_error": "boom"
             } })
+        );
+    }
+
+    #[test]
+    fn limit_events_serialize_with_stable_shape() {
+        let turn = AgentEvent::TurnLimitReached {
+            turns_executed: 3,
+            max_turns: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(&turn).unwrap(),
+            serde_json::json!({ "TurnLimitReached": { "turns_executed": 3, "max_turns": 3 } })
+        );
+        let context = AgentEvent::ContextLimitFailed {
+            reason: "context limit reached".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&context).unwrap(),
+            serde_json::json!({ "ContextLimitFailed": { "reason": "context limit reached" } })
+        );
+        let compaction = AgentEvent::CompactionFailed {
+            reason: "provider error".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&compaction).unwrap(),
+            serde_json::json!({ "CompactionFailed": { "reason": "provider error" } })
+        );
+    }
+
+    #[test]
+    fn stop_notice_text_uses_one_turn_basis() {
+        assert_eq!(
+            stop_notice_text(&StopNotice::TurnLimit {
+                turns_executed: 200,
+                max_turns: 200,
+            }),
+            "Agent stopped after 200 turns (limit 200)."
+        );
+        assert_eq!(
+            stop_notice_text(&StopNotice::ContextLimit {
+                turns_executed: 5,
+                max_turns: 200,
+            }),
+            "Context limit reached after 5 turns (limit 200)."
+        );
+        assert_eq!(
+            stop_notice_text(&StopNotice::Error),
+            "Agent stopped after truncation retries were exhausted."
         );
     }
 

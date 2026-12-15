@@ -561,6 +561,7 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                 setup_notice: notice.clone(),
                 tune_state,
                 overrides,
+                max_turns: options.max_turns,
             })
             .await
         }
@@ -681,6 +682,7 @@ mod tests {
 
     fn empty_config() -> Config {
         Config {
+            agent: tc_config::AgentConfig::default(),
             defaults: tc_config::DefaultConfig::default(),
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),
@@ -721,6 +723,7 @@ mod tests {
                 model: None,
                 plan: false,
                 continue_session: false,
+                max_turns: None,
             },
         )
         .await
@@ -956,6 +959,7 @@ mod tests {
         let files_before = manager.list().unwrap().len();
 
         let config = Config {
+            agent: tc_config::AgentConfig::default(),
             defaults: tc_config::DefaultConfig::default(),
             logging: tc_config::LoggingConfig::default(),
             session: tc_config::SessionConfig::default(),

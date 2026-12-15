@@ -213,6 +213,7 @@ async fn idle_unknown_command_emits_hint() {
     let senders = senders.view();
     let env = Env::default();
     let config = Config {
+        agent: tc_config::AgentConfig::default(),
         defaults: tc_config::DefaultConfig::default(),
         logging: tc_config::LoggingConfig::default(),
         session: tc_config::SessionConfig::default(),
@@ -700,4 +701,76 @@ fn resume_select_loads_target_and_rejects_unknown() {
     assert_eq!(loaded.context(), vec![AgentMessage::user("target content")]);
     assert!(resume_select(&mut manager, &current, &paths, "missing").is_err());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn apply_compact_summary_refreshes_summary_lock_and_guard() {
+    use std::sync::RwLock;
+
+    let mut manager = SessionManager::in_memory();
+    let mut session = manager.create().unwrap();
+    session.append(AgentMessage::user("hello"));
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (hint_tx, _hint_rx) = mpsc::unbounded_channel();
+    let summary_lock = Arc::new(RwLock::new(Some(AgentMessage::system(format!(
+        "{}old summary",
+        crate::compact::SUMMARY_PREFIX
+    )))));
+    let mut guard = CompactionGuard::new(0);
+
+    apply_compact_summary(
+        Ok("new summary".to_owned()),
+        &mut session,
+        &mut manager,
+        &events_tx,
+        &hint_tx,
+        &mut guard,
+        &summary_lock,
+    );
+
+    let stored = AgentMessage::system(format!("{}new summary", crate::compact::SUMMARY_PREFIX));
+    assert_eq!(summary_lock.read().unwrap().as_ref().unwrap(), &stored);
+    assert_eq!(session.context().last().unwrap(), &stored);
+    assert_eq!(guard.last_compacted_len, session.context().len());
+    assert!(matches!(
+        events_rx.try_recv().unwrap(),
+        AgentEvent::Compacted { summary } if summary == "new summary"
+    ));
+    assert!(matches!(
+        events_rx.try_recv().unwrap(),
+        AgentEvent::SessionSaved { .. }
+    ));
+}
+
+#[test]
+fn apply_compact_summary_failure_emits_event_without_mutating_state() {
+    use std::sync::RwLock;
+
+    let mut manager = SessionManager::in_memory();
+    let mut session = manager.create().unwrap();
+    session.append(AgentMessage::user("hello"));
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (hint_tx, mut hint_rx) = mpsc::unbounded_channel();
+    let summary_lock = Arc::new(RwLock::new(None));
+    let mut guard = CompactionGuard::new(7);
+
+    apply_compact_summary(
+        Err("boom".to_owned()),
+        &mut session,
+        &mut manager,
+        &events_tx,
+        &hint_tx,
+        &mut guard,
+        &summary_lock,
+    );
+
+    assert!(matches!(
+        events_rx.try_recv().unwrap(),
+        AgentEvent::CompactionFailed { reason } if reason == "boom"
+    ));
+    assert!(events_rx.try_recv().is_err(), "no SessionSaved on failure");
+    assert!(hint_rx.try_recv().unwrap().contains("boom"));
+    assert!(summary_lock.read().unwrap().is_none());
+    assert_eq!(guard.last_compacted_len, 7);
+    assert_eq!(session.context().len(), 1);
 }

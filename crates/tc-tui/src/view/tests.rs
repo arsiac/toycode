@@ -920,3 +920,36 @@ fn periodic_redraw_tracks_running_notice_and_live_tool() {
     view.set_notice("Copied");
     assert!(view.needs_periodic_redraw());
 }
+
+#[test]
+fn turn_limit_event_renders_interpolated_numbers() {
+    let mut view = ViewState::new("/work", true);
+    view.apply_event(AgentEvent::TurnLimitReached {
+        turns_executed: 3,
+        max_turns: 3,
+    });
+    let Some(Entry::Error(text)) = view.entries.last() else {
+        panic!("expected an error entry");
+    };
+    assert!(text.contains("Agent stopped after 3 turns (limit 3)."));
+    assert!(text.contains("/compact"));
+    assert!(
+        !text.contains('{'),
+        "format placeholders must be interpolated"
+    );
+}
+
+#[test]
+fn failure_events_render_reason_as_error_entries() {
+    let mut view = ViewState::new("/work", true);
+    view.apply_event(AgentEvent::ContextLimitFailed {
+        reason: "context limit reached".into(),
+    });
+    assert!(
+        matches!(view.entries.last(), Some(Entry::Error(text)) if text == "context limit reached")
+    );
+    view.apply_event(AgentEvent::CompactionFailed {
+        reason: "provider error".into(),
+    });
+    assert!(matches!(view.entries.last(), Some(Entry::Error(text)) if text == "provider error"));
+}

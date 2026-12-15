@@ -9,9 +9,10 @@ use tracing::warn;
 
 use super::paths::{config_dirs, config_file_path, data_dir, resolve_env_file};
 use super::{
-    CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS,
-    DEFAULT_LOG_LEVEL, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOKENS, DEFAULT_PROVIDER_TIMEOUT_SECS,
-    DEFAULT_REASONING, DEFAULT_SESSION_KEEP_DAYS, DEFAULT_SHOW_THINKING, DefaultConfig,
+    AgentConfig, CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_HARD_RESERVE_TOKENS, DEFAULT_KEEP_DAYS, DEFAULT_LOG_LEVEL, DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING,
+    DEFAULT_RESERVE_TOKENS, DEFAULT_SESSION_KEEP_DAYS, DEFAULT_SHOW_THINKING, DefaultConfig,
     DisplayConfig, LoggingConfig, MAX_RETRIES_LIMIT, ModelEntry, ModelOverride, OverrideSource,
     PARAMS_FILE, Profile, ProviderEntry, SessionConfig, ToolsConfig,
 };
@@ -109,6 +110,19 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
         },
         None => DisplayConfig::default(),
     };
+    let agent = match raw.agent {
+        Some(value) => AgentConfig {
+            max_turns: value.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+            reserve_tokens: value.reserve_tokens.unwrap_or(DEFAULT_RESERVE_TOKENS),
+            hard_reserve_tokens: value
+                .hard_reserve_tokens
+                .unwrap_or(DEFAULT_HARD_RESERVE_TOKENS),
+        },
+        None => AgentConfig::default(),
+    };
+    if agent.hard_reserve_tokens > agent.reserve_tokens {
+        return Err(ConfigError::InvalidHardReserveTokens);
+    }
     let tools = raw
         .tools
         .map_or_else(ToolsConfig::default, |value| ToolsConfig {
@@ -186,6 +200,7 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
     }
     let overrides = parse_overrides(raw.override_, &providers)?;
     Ok(Config {
+        agent,
         defaults,
         logging,
         session,
@@ -378,6 +393,7 @@ struct RawConfig {
     logging: Option<RawLogging>,
     session: Option<RawSession>,
     display: Option<RawDisplay>,
+    agent: Option<RawAgent>,
     tools: Option<RawTools>,
     #[serde(default)]
     provider: BTreeMap<String, RawProvider>,
@@ -430,6 +446,13 @@ struct RawSession {
 #[derive(Debug, Deserialize)]
 struct RawDisplay {
     thinking: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAgent {
+    max_turns: Option<usize>,
+    reserve_tokens: Option<u64>,
+    hard_reserve_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -574,6 +597,77 @@ mod tests {
         let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
         assert!(matches!(error, ConfigError::InvalidKeepDays));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_config_defaults() {
+        let root = temp_dir("agent-defaults");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
+
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(
+            config.agent,
+            AgentConfig {
+                max_turns: DEFAULT_MAX_TURNS,
+                reserve_tokens: DEFAULT_RESERVE_TOKENS,
+                hard_reserve_tokens: DEFAULT_HARD_RESERVE_TOKENS,
+            }
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_config_from_file_allows_zero_and_partial() {
+        let root = temp_dir("agent-custom");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("{MULTI}\n[agent]\nmax_turns = 0\nreserve_tokens = 9000\n");
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.agent.max_turns, 0);
+        assert_eq!(config.agent.reserve_tokens, 9000);
+        assert_eq!(
+            config.agent.hard_reserve_tokens,
+            DEFAULT_HARD_RESERVE_TOKENS
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_rejects_hard_reserve_over_reserve() {
+        let root = temp_dir("agent-bad-hard");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("{MULTI}\n[agent]\nreserve_tokens = 100\nhard_reserve_tokens = 200\n");
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+
+        let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
+        assert!(matches!(error, ConfigError::InvalidHardReserveTokens));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_rejects_negative_max_turns() {
+        let root = temp_dir("agent-negative");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("{MULTI}\n[agent]\nmax_turns = -1\n");
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+
+        let error = load(Profile::Dev, &dev_env(&root)).unwrap_err();
+        assert!(matches!(error, ConfigError::Parse(_)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_config_contains_agent_section() {
+        assert!(DEFAULT_CONFIG.contains("[agent]"));
+        assert!(DEFAULT_CONFIG.contains("max_turns"));
+        assert!(DEFAULT_CONFIG.contains("reserve_tokens"));
+        assert!(DEFAULT_CONFIG.contains("hard_reserve_tokens"));
     }
 
     #[test]

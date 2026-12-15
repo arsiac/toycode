@@ -10,8 +10,8 @@ use crate::session::{ForkResult, Session, SessionManager};
 use tc_ai::{Model, OpenAiProvider};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{
-    AgentEvent, AgentMessage, AgentOptions, AgentRun, ExtensionRegistry, RunAgentExtensionsParams,
-    run_agent_with_extensions,
+    AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentRunOutcome,
+    ExtensionRegistry, RunAgentExtensionsParams, StopNotice, run_agent_with_extensions,
 };
 use tc_tui::{
     EditorUi, FooterInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuiEnv, TuneUi,
@@ -26,7 +26,7 @@ use crate::app::{
     provider_setup_notice, short_cwd, tool_summary,
 };
 use crate::model::{ModelCmdCtx, apply_model_command, model_arg, select_model_runtime};
-use crate::run_once::{FinishSessionParams, finish_session};
+use crate::run_once::{CompactionGuard, FinishSessionParams, finish_session};
 use crate::tune::{CommitCtx, TuneState, commit, field_infos, tune_arg, tune_set_arg};
 use tc_config::ModelOverride;
 
@@ -69,6 +69,8 @@ pub(crate) struct TuiRun<'a> {
     pub(crate) tune_state: TuneState,
     /// 当前生效的覆盖切片。
     pub(crate) overrides: Vec<ModelOverride>,
+    /// 最大轮次数；None 表示回退到配置值。
+    pub(crate) max_turns: Option<usize>,
 }
 
 /// 产品层侧通信端点集合：14 个发送端与 `UiMailbox` 的 receiver 成对，
@@ -173,7 +175,9 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         setup_notice,
         mut tune_state,
         mut overrides,
+        max_turns,
     } = run;
+    let max_turns = max_turns.unwrap_or(config.agent.max_turns);
     let (mailbox, sockets) = ui_channels();
     // input receiver 移出消费；其余字段保留在 sockets 上，供 IdleCtx/RunCtx 借用。
     let mut input_rx = sockets.input;
@@ -245,6 +249,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         &branch,
         context::estimate_tokens(&session.context()),
     ));
+    let mut compaction_guard = CompactionGuard::new(session.context().len());
 
     let mut pending: VecDeque<String> = VecDeque::new();
     // 命令行位置参数作为首条消息，进入 TUI 后立即发起。
@@ -308,12 +313,14 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         };
 
         let _ = queue_tx.send(pending.iter().cloned().collect());
+        // stop_notice 每轮重置，只反映本轮结果，避免上一轮的停止原因污染下一轮。
+        let mut stop_notice: Option<StopNotice> = None;
         let mut messages = session.context();
         let before_len = messages.len();
         messages.push(AgentMessage::user(prompt.clone()));
         let _ = user_tx.send(prompt.clone());
         session.append(AgentMessage::user(prompt));
-        let (summary, transform, instruction_tokens) = build_transform(&session, env);
+        let (summary_lock, transform, instruction_tokens) = build_transform(&session, env);
 
         let cancel = CancellationToken::new();
         let (steering_tx, steering_rx) = mpsc::unbounded_channel::<String>();
@@ -340,10 +347,13 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                     follow_up: follow_rx,
                     cancel: cancel.clone(),
                     events: events_tx.clone(),
-                    options: AgentOptions::default(),
+                    options: AgentOptions {
+                        max_turns,
+                        max_truncation_retries: 2,
+                    },
                 },
                 extensions: Arc::clone(&extensions),
-                transform: Some(transform),
+                transform: Some(transform.clone()),
             });
             tokio::pin!(agent);
             loop {
@@ -379,6 +389,8 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                             &mut manager,
                             &events_tx,
                             hint_tx,
+                            &mut compaction_guard,
+                            &summary_lock,
                         );
                         let _ = info_tx.send(footer_info(
                             &model,
@@ -394,7 +406,15 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
         if compact.running
             && let Some(summary) = compact.rx.recv().await
         {
-            apply_compact_summary(summary, &mut session, &mut manager, &events_tx, hint_tx);
+            apply_compact_summary(
+                summary,
+                &mut session,
+                &mut manager,
+                &events_tx,
+                hint_tx,
+                &mut compaction_guard,
+                &summary_lock,
+            );
             let _ = info_tx.send(footer_info(
                 &model,
                 &branch,
@@ -407,18 +427,41 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
             break;
         }
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
                 paused = false;
+                let AgentRunOutcome {
+                    reason,
+                    turns_executed,
+                } = outcome;
+                // TUI 不退出进程，但仍按 reason 写入 stop_notice 以追加会话说明。
+                match reason {
+                    AgentEndReason::MaxTurns => {
+                        stop_notice = Some(StopNotice::TurnLimit {
+                            turns_executed,
+                            max_turns,
+                        });
+                    }
+                    AgentEndReason::Error => stop_notice = Some(StopNotice::Error),
+                    AgentEndReason::Completed | AgentEndReason::Cancelled => {}
+                }
                 if let Err(error) = finish_session(FinishSessionParams {
                     manager: &mut manager,
                     session: &mut session,
                     messages,
                     before_len,
-                    summary,
+                    summary: summary_lock,
                     instruction_tokens,
                     provider: &provider,
                     model: &model,
                     events: &events_tx,
+                    transform: &transform,
+                    reserve_tokens: config.agent.reserve_tokens,
+                    hard_reserve_tokens: config.agent.hard_reserve_tokens,
+                    guard: &mut compaction_guard,
+                    stop_notice: &mut stop_notice,
+                    cancel: cancel.clone(),
+                    turns_executed,
+                    max_turns,
                 })
                 .await
                 {
@@ -430,6 +473,10 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                 paused = true;
                 error!(error = %error, "agent run failed");
                 let _ = notice_tx.send(format_runtime_error(&error));
+                // 本轮已产生的 assistant/tool 消息同样回写，避免只留下 user prompt。
+                for message in messages.into_iter().skip(before_len + 1) {
+                    session.append(message);
+                }
                 if let Err(error) = manager.save(&session) {
                     error!(error = %error, "failed to save session after error");
                 }

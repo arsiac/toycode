@@ -32,6 +32,15 @@ keep_days = 7
 [display]
 thinking = true
 
+[agent]
+# Agent 最大轮次数；0 表示不限制。命令行 --max-turns 优先。
+max_turns = 200
+# 软压缩预留 token；达到 context_window - reserve_tokens 时压缩。
+reserve_tokens = 16384
+# 硬阈值预留 token；压缩后投影仍超 window - 此值则失败。0 表示禁用。
+# 必须大于 0 且不超过 reserve_tokens。
+hard_reserve_tokens = 2048
+
 # Add a provider to get started:
 # [provider.myapi]
 # name = "My API"
@@ -65,6 +74,12 @@ pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// 模型默认开启思考。
 pub const DEFAULT_REASONING: bool = true;
+/// Agent 默认最大轮次数。
+pub const DEFAULT_MAX_TURNS: usize = 200;
+/// 上下文软压缩默认预留 token。
+pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
+/// 上下文硬阈值默认预留 token。
+pub const DEFAULT_HARD_RESERVE_TOKENS: u64 = 2_048;
 
 mod loader;
 mod model_ref;
@@ -315,6 +330,27 @@ impl Default for DisplayConfig {
     }
 }
 
+/// Agent 运行上限配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// 最大轮次数；0 表示不限制。
+    pub max_turns: usize,
+    /// 软压缩预留 token。
+    pub reserve_tokens: u64,
+    /// 硬阈值预留 token；0 表示禁用硬闸。
+    pub hard_reserve_tokens: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_turns: DEFAULT_MAX_TURNS,
+            reserve_tokens: DEFAULT_RESERVE_TOKENS,
+            hard_reserve_tokens: DEFAULT_HARD_RESERVE_TOKENS,
+        }
+    }
+}
+
 /// 内置工具的启用与停用配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolsConfig {
@@ -327,6 +363,8 @@ pub struct ToolsConfig {
 /// 完整的运行配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// `[agent]` 段的运行上限配置。
+    pub agent: AgentConfig,
     /// `[default]` 段的全局默认值。
     pub defaults: DefaultConfig,
     /// 日志配置。
@@ -412,6 +450,9 @@ pub enum ConfigError {
     /// 最大输出 token 数为零。
     #[error("max_tokens must be greater than zero")]
     InvalidMaxTokens,
+    /// 硬阈值预留 token 超过软压缩预留 token。
+    #[error("hard_reserve_tokens must not exceed reserve_tokens")]
+    InvalidHardReserveTokens,
 }
 
 /// API Key 来源问题。
