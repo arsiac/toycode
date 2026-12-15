@@ -12,8 +12,8 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use futures::StreamExt;
-use ratatui::{Terminal, TerminalOptions, Viewport};
 use ratatui::backend::CrosstermBackend;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
@@ -239,4 +239,3 @@ impl Drop for TerminalRestoreGuard<'_> {
         *self.keys = Some(EventStream::new());
     }
 }
-

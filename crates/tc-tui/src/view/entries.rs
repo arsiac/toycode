@@ -2,7 +2,10 @@
 
 use super::*;
 
-pub(super) fn entries_from_history(messages: Vec<AgentMessage>, show_thinking: bool) -> (Vec<Entry>, Usage) {
+pub(super) fn entries_from_history(
+    messages: Vec<AgentMessage>,
+    show_thinking: bool,
+) -> (Vec<Entry>, Usage) {
     let mut entries = Vec::new();
     let mut usage = Usage::default();
     for message in messages {
@@ -103,7 +106,6 @@ pub(super) fn find_tool_mut<'a>(entries: &'a mut [Entry], id: &str) -> Option<&'
         .find(|entry| matches!(entry, Entry::Tool { id: tool_id, .. } if tool_id == id))
 }
 
-
 impl ViewState {
     /// 追加一条用户消息并跟随到底部。
     pub fn push_user(&mut self, text: impl Into<String>) {
@@ -149,7 +151,6 @@ impl ViewState {
         self.entries.push(Entry::Warning(text));
         self.scroll = ScrollState::Follow;
     }
-
 
     /// 记录已提交的输入。
     pub fn remember(&mut self, text: impl Into<String>) {

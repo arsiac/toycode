@@ -28,11 +28,7 @@ pub(super) fn running_title(view: &ViewState, width: u16) -> Line<'static> {
         .unwrap_or_default();
     let spinner = spinner_frame(elapsed);
     let leading = format!("{} ", "─".repeat(LEADING_BARS));
-    let text = format!(
-        " turn {} {:.1}s ",
-        view.turn_index,
-        elapsed.as_secs_f64()
-    );
+    let text = format!(" turn {} {:.1}s ", view.turn_index, elapsed.as_secs_f64());
     let used = display_width(&leading) + display_width(spinner) + display_width(&text);
     let remaining = (width as usize).saturating_sub(used);
     Line::from(vec![

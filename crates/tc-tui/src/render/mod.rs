@@ -98,7 +98,10 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         if let Some(selection) = view.selection {
             highlight_selection(&mut lines, selection);
         }
-        trace!(elapsed_us = rebuild_start.elapsed().as_micros(), "build entry lines");
+        trace!(
+            elapsed_us = rebuild_start.elapsed().as_micros(),
+            "build entry lines"
+        );
         view.history_cache = HistoryCache {
             revision,
             width: text_width,
@@ -212,7 +215,10 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
     if let Some(area) = resume_area {
         draw_resume_list(frame, view, area);
     }
-    trace!(elapsed_us = frame_start.elapsed().as_micros(), cache_hit, "draw frame");
+    trace!(
+        elapsed_us = frame_start.elapsed().as_micros(),
+        cache_hit, "draw frame"
+    );
 }
 
 /// 取最后一条助手消息的渲染后文本，供无选择时复制（所见即所得，与 selection_text 同口径）。
@@ -222,4 +228,3 @@ pub(crate) fn rendered_last_assistant_text(view: &ViewState, width: usize) -> Op
     let lines = rendered.iter().map(|line| line_text(line)).collect();
     Some(normalize_copied_text(lines))
 }
-

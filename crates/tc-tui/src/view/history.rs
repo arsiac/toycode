@@ -85,7 +85,6 @@ impl ViewState {
         self.textarea = Self::new_textarea(text);
     }
 
-
     /// 相对滚动会话历史，切到固定偏移。
     pub fn scroll_history(&mut self, delta: isize) {
         let current = self.scroll_offset as isize;
@@ -109,7 +108,6 @@ impl ViewState {
     pub fn scroll_history_bottom(&mut self) {
         self.scroll = ScrollState::Follow;
     }
-
 
     /// 切换最近一段思考的展开状态。
     pub fn toggle_thinking(&mut self) {
@@ -177,6 +175,4 @@ impl ViewState {
         };
         self.set_input(&text);
     }
-
 }
-

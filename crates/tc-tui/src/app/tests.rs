@@ -445,9 +445,11 @@ fn ctrl_c_clears_input_first() {
     assert!(input_rx.try_recv().is_err());
     assert!(view.last_ctrl_c.is_none());
     assert_eq!(view.notice_text(), Some("Input cleared"));
-    assert!(view.entries.iter().all(
-        |entry| !matches!(entry, crate::view::Entry::Info(text) if text == "Input cleared")
-    ));
+    assert!(
+        view.entries.iter().all(
+            |entry| !matches!(entry, crate::view::Entry::Info(text) if text == "Input cleared")
+        )
+    );
 }
 
 #[test]
@@ -666,14 +668,24 @@ fn mouse_move_does_not_request_redraw_but_scroll_does() {
         row: 3,
         modifiers: KeyModifiers::NONE,
     };
-    assert!(!handle_mouse(moved, &mut view, &mut gesture, &mut auto_scroll));
+    assert!(!handle_mouse(
+        moved,
+        &mut view,
+        &mut gesture,
+        &mut auto_scroll
+    ));
     let scroll = MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 3,
         row: 3,
         modifiers: KeyModifiers::NONE,
     };
-    assert!(handle_mouse(scroll, &mut view, &mut gesture, &mut auto_scroll));
+    assert!(handle_mouse(
+        scroll,
+        &mut view,
+        &mut gesture,
+        &mut auto_scroll
+    ));
 }
 
 #[test]
@@ -694,4 +706,3 @@ fn tune_selector_update_refreshes_fields() {
     assert_eq!(selector.fields[0].value, "200000");
     assert_eq!(selector.fields[0].source, "cmd");
 }
-

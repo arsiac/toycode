@@ -66,7 +66,11 @@ pub(crate) fn highlight_selection(lines: &mut [Line<'static>], selection: Select
             let hit_start = from.max(span_start);
             let hit_end = to.min(span_end);
             if hit_start < hit_end {
-                result.extend(split_span_by_columns(&span, hit_start - span_start, hit_end - span_start));
+                result.extend(split_span_by_columns(
+                    &span,
+                    hit_start - span_start,
+                    hit_end - span_start,
+                ));
             } else {
                 result.push(span);
             }

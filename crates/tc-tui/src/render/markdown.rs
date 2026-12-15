@@ -99,7 +99,11 @@ pub(super) fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
 pub(super) fn render_markdown(text: &str, base: Style, width: usize) -> Vec<Line<'static>> {
     let started = Instant::now();
     // 极窄终端（width<=2）不注入缩进，避免基准缩进吃掉全部可用宽度。
-    let indent = if width > MD_INDENT.len() { MD_INDENT } else { "" };
+    let indent = if width > MD_INDENT.len() {
+        MD_INDENT
+    } else {
+        ""
+    };
     let inner = width.saturating_sub(indent.len()).max(1);
     let mut lines = Vec::new();
     let mut in_code = false;
@@ -109,7 +113,10 @@ pub(super) fn render_markdown(text: &str, base: Style, width: usize) -> Vec<Line
                 in_code = false;
             } else {
                 lines.extend(wrap_spans(
-                    vec![Span::styled(raw.to_owned(), base.fg(MD_CODE_FG).bg(MD_CODE_BG))],
+                    vec![Span::styled(
+                        raw.to_owned(),
+                        base.fg(MD_CODE_FG).bg(MD_CODE_BG),
+                    )],
                     inner,
                 ));
             }
@@ -137,7 +144,10 @@ pub(super) fn render_markdown(text: &str, base: Style, width: usize) -> Vec<Line
             continue;
         }
         if let Some((indent, number, content)) = parse_ordered(raw) {
-            let mut spans = vec![prefix_span(&format!("{}{}. ", " ".repeat(indent), number), base)];
+            let mut spans = vec![prefix_span(
+                &format!("{}{}. ", " ".repeat(indent), number),
+                base,
+            )];
             spans.extend(inline_spans(content, base));
             lines.extend(wrap_spans(spans, inner));
             continue;
@@ -321,14 +331,30 @@ mod tests {
     #[test]
     fn inline_bold_italic_code_and_link() {
         let spans = inline_spans("**b** *i* `c` [x](url)", Style::default());
-        assert!(spans.iter().any(|s| s.content == "b"
-            && s.style.add_modifier.contains(Modifier::BOLD)));
-        assert!(spans.iter().any(|s| s.content == "i"
-            && s.style.add_modifier.contains(Modifier::ITALIC)));
-        assert!(spans.iter().any(|s| s.content == "c" && s.style.fg == Some(MD_INLINE_CODE_FG)));
-        assert!(spans.iter().any(|s| s.content == "x"
-            && s.style.add_modifier.contains(Modifier::UNDERLINED)));
-        assert!(!spans.iter().any(|s| s.content.contains("url")), "link url must be omitted");
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "b" && s.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "i" && s.style.add_modifier.contains(Modifier::ITALIC))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "c" && s.style.fg == Some(MD_INLINE_CODE_FG))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "x" && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
+        assert!(
+            !spans.iter().any(|s| s.content.contains("url")),
+            "link url must be omitted"
+        );
     }
 
     #[test]
@@ -364,7 +390,11 @@ mod tests {
 
     #[test]
     fn code_block_keeps_indent_and_skips_fences() {
-        let rendered = text_of(&render_markdown("```\n  let x = 1;\n```", Style::default(), 40));
+        let rendered = text_of(&render_markdown(
+            "```\n  let x = 1;\n```",
+            Style::default(),
+            40,
+        ));
         assert!(!rendered.contains("```"), "{rendered}");
         assert!(rendered.contains("  let x = 1;"), "{rendered}");
     }
@@ -377,11 +407,7 @@ mod tests {
 
     #[test]
     fn wrap_spans_handles_wide_and_zero_width() {
-        let spans = vec![
-            Span::raw("中"),
-            Span::raw("\u{0301}"),
-            Span::raw("abc"),
-        ];
+        let spans = vec![Span::raw("中"), Span::raw("\u{0301}"), Span::raw("abc")];
         let lines = wrap_spans(spans, 2);
         assert!(lines.len() >= 2, "wide char should wrap: {lines:?}");
         let joined: String = lines.iter().map(|line| line_text(line)).collect();

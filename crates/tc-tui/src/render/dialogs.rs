@@ -9,7 +9,12 @@ pub(super) fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState) {
     };
     let area = frame.area();
     let width = area.width.saturating_sub(6).clamp(28, 72);
-    let height = area.height.saturating_sub(4).clamp(10, 16).min(area.height).max(1);
+    let height = area
+        .height
+        .saturating_sub(4)
+        .clamp(10, 16)
+        .min(area.height)
+        .max(1);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -48,10 +53,7 @@ pub(super) fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState) {
             let text = if field.kind == crate::TuneFieldKind::Reset {
                 format!("{marker}{}", field.label)
             } else {
-                format!(
-                    "{marker}{:<18}{:<24}({})",
-                    field.label, value, field.source
-                )
+                format!("{marker}{:<18}{:<24}({})", field.label, value, field.source)
             };
             let style = if active {
                 Style::default().fg(Color::Cyan)

@@ -799,7 +799,11 @@ fn set_running_manages_timer_start_and_stop() {
     assert!(view.running);
     let started = view.run_started_at.expect("start instant set");
     view.set_running(true);
-    assert_eq!(view.run_started_at, Some(started), "duplicate start must not reset timer");
+    assert_eq!(
+        view.run_started_at,
+        Some(started),
+        "duplicate start must not reset timer"
+    );
     view.set_running(false);
     assert!(!view.running);
     assert_eq!(view.run_started_at, None, "stop should clear start instant");
@@ -820,19 +824,28 @@ fn history_events_invalidate_but_status_events_do_not() {
     let mut view = ViewState::new("/work", true);
     let before = view.history_revision;
     view.apply_event(AgentEvent::AgentStart);
-    assert_eq!(view.history_revision, before, "status-only event keeps history cache");
+    assert_eq!(
+        view.history_revision, before,
+        "status-only event keeps history cache"
+    );
 
     view.apply_event(AgentEvent::MessageUpdate {
         text: "stream".into(),
         thinking: false,
     });
-    assert_eq!(view.history_revision, before, "pending text renders incrementally, not cached");
+    assert_eq!(
+        view.history_revision, before,
+        "pending text renders incrementally, not cached"
+    );
     let after_pending = view.history_revision;
     view.apply_event(AgentEvent::MessageUpdate {
         text: "reason".into(),
         thinking: true,
     });
-    assert!(view.history_revision > after_pending, "thinking writes cached Entry::Thinking");
+    assert!(
+        view.history_revision > after_pending,
+        "thinking writes cached Entry::Thinking"
+    );
     let after_thinking = view.history_revision;
     view.apply_event(AgentEvent::ToolExecutionStart {
         id: "t1".into(),
@@ -850,7 +863,10 @@ fn push_and_selection_mutators_invalidate_history() {
     assert!(view.history_revision > revision);
     let revision = view.history_revision;
     view.set_queued(vec!["queued".into()]);
-    assert_eq!(view.history_revision, revision, "queued renders incrementally, not cached");
+    assert_eq!(
+        view.history_revision, revision,
+        "queued renders incrementally, not cached"
+    );
     let revision = view.history_revision;
     view.set_selection(Some(Selection {
         anchor: SelectionPoint { line: 0, column: 1 },
@@ -888,7 +904,10 @@ fn live_elapsed_tool_detection_excludes_replayed_and_shell_tools() {
         panic!("tool entry expected");
     };
     *name = "bash".into();
-    assert!(!view.has_live_elapsed_tool(), "shell tools render no timing");
+    assert!(
+        !view.has_live_elapsed_tool(),
+        "shell tools render no timing"
+    );
 }
 
 #[test]

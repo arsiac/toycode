@@ -67,4 +67,3 @@ pub(super) fn open_external_editor(
     }
     Ok(())
 }
-

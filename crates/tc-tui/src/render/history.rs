@@ -14,7 +14,13 @@ pub(crate) struct HistoryCache {
 }
 
 /// 在 transcript 最右一列绘制滚动条。
-pub(super) fn draw_scrollbar(frame: &mut Frame, area: Rect, visible: usize, total: usize, offset: usize) {
+pub(super) fn draw_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    visible: usize,
+    total: usize,
+    offset: usize,
+) {
     let height = area.height as usize;
     if height == 0 || total <= visible {
         return;
@@ -342,14 +348,24 @@ pub(super) fn wrap_text(content: &str, width: usize) -> Vec<String> {
 }
 
 /// 追加折行后铺满底色的行。
-pub(super) fn push_filled(block: &mut Vec<Line<'static>>, content: &str, style: Style, width: usize) {
+pub(super) fn push_filled(
+    block: &mut Vec<Line<'static>>,
+    content: &str,
+    style: Style,
+    width: usize,
+) {
     for segment in wrap_text(content, width) {
         block.push(fill_line(&segment, style, width));
     }
 }
 
 /// 追加折行后的普通文本行。
-pub(super) fn push_plain(block: &mut Vec<Line<'static>>, content: &str, style: Style, width: usize) {
+pub(super) fn push_plain(
+    block: &mut Vec<Line<'static>>,
+    content: &str,
+    style: Style,
+    width: usize,
+) {
     for segment in wrap_text(content, width) {
         block.push(Line::from(Span::styled(segment, style)));
     }

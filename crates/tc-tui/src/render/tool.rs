@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 pub(super) fn tool_title(name: &str, args: &Value) -> String {
     match name {
         "read" | "edit" | "write" => {
@@ -42,7 +41,11 @@ pub(super) fn read_range(args: &Value) -> String {
     }
 }
 
-pub(super) fn tool_timing(finished: bool, started_at: Option<Instant>, duration_ms: Option<u64>) -> String {
+pub(super) fn tool_timing(
+    finished: bool,
+    started_at: Option<Instant>,
+    duration_ms: Option<u64>,
+) -> String {
     if finished {
         format!(" Took {:.1}s", duration_ms.unwrap_or(0) as f64 / 1000.0)
     } else if let Some(start) = started_at {
@@ -78,4 +81,3 @@ pub(super) fn compact_value(value: &Value) -> String {
         other => other.to_string(),
     }
 }
-

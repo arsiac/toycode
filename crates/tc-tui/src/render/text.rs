@@ -52,4 +52,3 @@ pub(super) fn normalize_copied_text(lines: Vec<String>) -> String {
         .trim()
         .to_owned()
 }
-

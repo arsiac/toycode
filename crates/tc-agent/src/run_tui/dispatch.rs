@@ -1,10 +1,10 @@
 // 命令分发：借用视图与三条分发链。
 
-use super::*;
 use super::compact::spawn_compact;
 use super::resume::{collect_resume_sessions, resume_preview_messages, resume_select};
-use super::session::{handle_session_command, handle_tui_command, SessionCtx};
+use super::session::{SessionCtx, handle_session_command, handle_tui_command};
 use super::tune::apply_tune_internal;
+use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct UiSenders<'a> {
@@ -62,7 +62,10 @@ pub(super) struct RunCtx<'a> {
 
 /// 空闲链：match 全量 Command，未识别交给 Tui 域发 hint。
 /// Prompt 不是 Command，由主循环在调用本函数前分流。
-pub(super) async fn dispatch_idle(cmd: Command, ctx: &mut IdleCtx<'_>) -> Result<Flow, Box<dyn Error>> {
+pub(super) async fn dispatch_idle(
+    cmd: Command,
+    ctx: &mut IdleCtx<'_>,
+) -> Result<Flow, Box<dyn Error>> {
     match cmd {
         Command::Model { arg } => {
             let switched = apply_model_command(
@@ -103,7 +106,11 @@ pub(super) async fn dispatch_idle(cmd: Command, ctx: &mut IdleCtx<'_>) -> Result
             if arg.is_empty() {
                 let _ = ctx.sockets.tune_ui.send(TuneUi::Open {
                     model: format!("{}/{}", ctx.model.provider, ctx.model.id),
-                    fields: field_infos(ctx.model, &ctx.config.overrides, ctx.tune_state.overrides()),
+                    fields: field_infos(
+                        ctx.model,
+                        &ctx.config.overrides,
+                        ctx.tune_state.overrides(),
+                    ),
                 });
             } else {
                 let result = apply_tune_internal(&arg, ctx);
@@ -125,23 +132,24 @@ pub(super) async fn dispatch_idle(cmd: Command, ctx: &mut IdleCtx<'_>) -> Result
                 .max_by_key(|info| info.last_activity_ms)
                 .map(|info| info.id.clone());
             *ctx.resume_paths = paths;
-            let _ = ctx.sockets.resume_ui.send(ResumeUi::Open { sessions, status });
+            let _ = ctx
+                .sockets
+                .resume_ui
+                .send(ResumeUi::Open { sessions, status });
             if let Some(id) = latest
                 && let Ok(messages) = resume_preview_messages(ctx.resume_paths, &id)
             {
                 let _ = ctx.sockets.resume_ui.send(ResumeUi::Preview { messages });
             }
         }
-        Command::ResumePreview { id } => {
-            match resume_preview_messages(ctx.resume_paths, &id) {
-                Ok(messages) => {
-                    let _ = ctx.sockets.resume_ui.send(ResumeUi::Preview { messages });
-                }
-                Err(error) => {
-                    let _ = ctx.sockets.hints.send(format!("Command failed: {error}"));
-                }
+        Command::ResumePreview { id } => match resume_preview_messages(ctx.resume_paths, &id) {
+            Ok(messages) => {
+                let _ = ctx.sockets.resume_ui.send(ResumeUi::Preview { messages });
             }
-        }
+            Err(error) => {
+                let _ = ctx.sockets.hints.send(format!("Command failed: {error}"));
+            }
+        },
         Command::ResumeSelect { id } => {
             let active = ctx
                 .manager
@@ -178,7 +186,8 @@ pub(super) async fn dispatch_idle(cmd: Command, ctx: &mut IdleCtx<'_>) -> Result
                     events: ctx.sockets.events,
                     model_info: ctx.sockets.model_info,
                 };
-                match handle_session_command(&name, &mut session_ctx, CancellationToken::new()).await
+                match handle_session_command(&name, &mut session_ctx, CancellationToken::new())
+                    .await
                 {
                     Ok(true) => true,
                     Ok(false) => false,
@@ -204,7 +213,10 @@ pub(super) async fn dispatch_idle(cmd: Command, ctx: &mut IdleCtx<'_>) -> Result
 }
 
 /// Tui 域命令：把 handle_tui_command 的结果映射为 Flow。
-pub(super) async fn dispatch_tui(name: &str, ctx: &mut IdleCtx<'_>) -> Result<Flow, Box<dyn Error>> {
+pub(super) async fn dispatch_tui(
+    name: &str,
+    ctx: &mut IdleCtx<'_>,
+) -> Result<Flow, Box<dyn Error>> {
     let handled = handle_tui_command(
         name,
         ctx.extensions,

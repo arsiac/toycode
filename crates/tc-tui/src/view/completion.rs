@@ -4,8 +4,8 @@ use super::*;
 
 /// 可补全的内置命令。
 pub(super) const BUILTIN_COMMANDS: &[&str] = &[
-    "/plan", "/new", "/resume", "/compact", "/model", "/tune", "/editor", "/quit", "/exit", "/fork",
-    "/lineage",
+    "/plan", "/new", "/resume", "/compact", "/model", "/tune", "/editor", "/quit", "/exit",
+    "/fork", "/lineage",
 ];
 
 /// 返回内置命令的补全说明；未知命令返回空串。
@@ -96,6 +96,4 @@ impl ViewState {
         self.completion_open = false;
         self.suggestions.clear();
     }
-
 }
-

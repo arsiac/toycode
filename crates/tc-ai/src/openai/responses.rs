@@ -45,15 +45,20 @@ pub(super) fn build_responses_request(
                 }
                 for block in &message.content {
                     match block {
-                        ContentBlock::ToolCall { id, name, arguments } => input.push(json!({
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => input.push(json!({
                             "type": "function_call",
                             "call_id": id,
                             "name": name,
                             "arguments": arguments.to_string(),
                         })),
-                        ContentBlock::Thinking { signature: Some(signature), .. }
-                            if !signature.is_empty() =>
-                        {
+                        ContentBlock::Thinking {
+                            signature: Some(signature),
+                            ..
+                        } if !signature.is_empty() => {
                             input.push(json!({
                                 "type": "reasoning",
                                 "summary": [],
@@ -86,12 +91,17 @@ pub(super) fn build_responses_request(
         body["instructions"] = json!(instructions.join("\n"));
     }
     if !tools.is_empty() {
-        body["tools"] = json!(tools.iter().map(|tool| json!({
-            "type": "function",
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.parameters,
-        })).collect::<Vec<_>>());
+        body["tools"] = json!(
+            tools
+                .iter()
+                .map(|tool| json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                }))
+                .collect::<Vec<_>>()
+        );
     }
     if model.reasoning {
         let mut reasoning = json!({ "summary": "auto" });
@@ -337,7 +347,8 @@ fn handle_event(value: Value, state: &mut ParseState) -> Result<Vec<StreamEvent>
                         },
                     );
                     if event_type == "response.output_item.done"
-                        && let Some(encrypted) = item.get("encrypted_content").and_then(Value::as_str)
+                        && let Some(encrypted) =
+                            item.get("encrypted_content").and_then(Value::as_str)
                         && !encrypted.is_empty()
                     {
                         out.push(StreamEvent::ContentBlockDelta {
@@ -409,9 +420,7 @@ fn handle_event(value: Value, state: &mut ParseState) -> Result<Vec<StreamEvent>
                             },
                         });
                         // 回写状态，避免重复的 done 事件再次拼接同一份参数。
-                        state
-                            .tool_arguments
-                            .insert(index, arguments.to_owned());
+                        state.tool_arguments.insert(index, arguments.to_owned());
                     }
                 }
                 _ => {}
@@ -427,7 +436,11 @@ fn handle_event(value: Value, state: &mut ParseState) -> Result<Vec<StreamEvent>
                 && !delta.is_empty()
             {
                 let index = state.tool_index(&item_id);
-                state.tool_arguments.entry(index).or_default().push_str(delta);
+                state
+                    .tool_arguments
+                    .entry(index)
+                    .or_default()
+                    .push_str(delta);
                 out.push(StreamEvent::ContentBlockDelta {
                     index,
                     delta: ContentDelta::ToolCallArguments {
@@ -823,8 +836,9 @@ mod tests {
 
     #[test]
     fn error_event_surfaces_as_stream_error() {
-        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
-            vec![Ok(b"data: {\"type\":\"error\",\"message\":\"boom\"}\n\n".to_vec())];
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> = vec![Ok(
+            b"data: {\"type\":\"error\",\"message\":\"boom\"}\n\n".to_vec(),
+        )];
         let results: Vec<Result<StreamEvent>> = futures::executor::block_on(
             parse_responses_sse(
                 futures::stream::iter(chunks),
@@ -833,6 +847,10 @@ mod tests {
             )
             .collect::<Vec<_>>(),
         );
-        assert!(results.iter().any(|result| matches!(result, Err(Error::Stream(_)))));
+        assert!(
+            results
+                .iter()
+                .any(|result| matches!(result, Err(Error::Stream(_))))
+        );
     }
 }

@@ -170,4 +170,3 @@ pub(super) fn handle_resume_selector_key(
         view.close_resume_selector();
     }
 }
-

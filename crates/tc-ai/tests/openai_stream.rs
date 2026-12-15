@@ -105,5 +105,9 @@ async fn model_max_output_tokens_reaches_http_request() {
         .collect()
         .await;
     server.await.unwrap();
-    assert!(events.iter().any(|event| matches!(event, StreamEvent::MessageStart { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::MessageStart { .. }))
+    );
 }

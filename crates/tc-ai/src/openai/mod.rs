@@ -311,11 +311,18 @@ impl Provider for OpenAiProvider {
         let (body, fallback_body) = match protocol {
             OpenAiProtocol::Completions => (
                 build_request(model, messages, tools, options, TokenField::Completion),
-                Some(build_request(model, messages, tools, options, TokenField::Legacy)),
+                Some(build_request(
+                    model,
+                    messages,
+                    tools,
+                    options,
+                    TokenField::Legacy,
+                )),
             ),
-            OpenAiProtocol::Responses => {
-                (build_responses_request(model, messages, tools, options), None)
-            }
+            OpenAiProtocol::Responses => (
+                build_responses_request(model, messages, tools, options),
+                None,
+            ),
         };
 
         // 在 async move 块里完成请求和状态码检查：stream() 本身不是 async，
@@ -333,9 +340,11 @@ impl Provider for OpenAiProvider {
             .await
             {
                 Ok(response) => Ok(response),
-                Err(Error::Api { status, body: error_body })
-                    if protocol == OpenAiProtocol::Completions
-                        && should_fallback_to_max_tokens(status, &error_body) =>
+                Err(Error::Api {
+                    status,
+                    body: error_body,
+                }) if protocol == OpenAiProtocol::Completions
+                    && should_fallback_to_max_tokens(status, &error_body) =>
                 {
                     debug!(
                         model = %request_model,
@@ -453,8 +462,14 @@ mod tests {
     #[test]
     fn fallback_detection_requires_field_name_and_unsupported_wording() {
         let supported = [
-            (400, "unrecognized request argument supplied: max_completion_tokens"),
-            (400, "{\"error\":\"Unknown parameter: max_completion_tokens\"}"),
+            (
+                400,
+                "unrecognized request argument supplied: max_completion_tokens",
+            ),
+            (
+                400,
+                "{\"error\":\"Unknown parameter: max_completion_tokens\"}",
+            ),
             (400, "max_completion_tokens is not supported"),
             (400, "Extra inputs are not permitted: max_completion_tokens"),
             (422, "unexpected argument max_completion_tokens"),
@@ -496,7 +511,10 @@ mod tests {
             let mut request = [0u8; 4096];
             let _ = socket.read(&mut request).await.unwrap();
             let first = String::from_utf8_lossy(&request);
-            assert!(first.contains("max_completion_tokens"), "first body: {first}");
+            assert!(
+                first.contains("max_completion_tokens"),
+                "first body: {first}"
+            );
             assert!(!first.contains("\"max_tokens\""), "first body: {first}");
             let error = r#"{"error":{"message":"Unrecognized request argument supplied: max_completion_tokens"}}"#;
             let response = format!(
@@ -512,7 +530,10 @@ mod tests {
             let _ = socket.read(&mut request).await.unwrap();
             let second = String::from_utf8_lossy(&request);
             assert!(second.contains("\"max_tokens\""), "second body: {second}");
-            assert!(!second.contains("max_completion_tokens"), "second body: {second}");
+            assert!(
+                !second.contains("max_completion_tokens"),
+                "second body: {second}"
+            );
             let chunk = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}
 
 data: [DONE]
@@ -624,7 +645,11 @@ data: [DONE]
             })
             .collect();
         assert_eq!(text, "hello");
-        assert!(events.iter().any(|event| matches!(event, crate::StreamEvent::Usage(_))));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::StreamEvent::Usage(_)))
+        );
         assert_eq!(events.last(), Some(&crate::StreamEvent::MessageStop));
     }
 }

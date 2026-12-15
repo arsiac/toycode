@@ -59,7 +59,11 @@ pub(super) fn parse_command(s: &str) -> Command {
     match s {
         "resume" => return Command::Resume,
         "lineage" | "compact" => return Command::Session { name: s.to_owned() },
-        "quit" | "exit" => return Command::Tui { name: "quit".to_owned() },
+        "quit" | "exit" => {
+            return Command::Tui {
+                name: "quit".to_owned(),
+            };
+        }
         "plan" | "new" | "fork" => return Command::Tui { name: s.to_owned() },
         "interrupt" => return Command::Interrupt,
         _ => {}
@@ -79,7 +83,5 @@ pub(super) fn parse_command(s: &str) -> Command {
             id: id.trim().to_owned(),
         };
     }
-    Command::Unknown {
-        raw: s.to_owned(),
-    }
+    Command::Unknown { raw: s.to_owned() }
 }

@@ -114,6 +114,4 @@ impl ViewState {
             }
         }
     }
-
 }
-

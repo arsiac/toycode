@@ -1,7 +1,7 @@
 // 弹窗 tune 内部命令处理。
 
-use super::*;
 use super::dispatch::IdleCtx;
+use super::*;
 
 /// 处理弹窗发出的 tune 内部命令并统一提交。
 pub(super) fn apply_tune_internal(arg: &str, ctx: &mut IdleCtx<'_>) -> Result<(), String> {
@@ -38,4 +38,3 @@ pub(super) fn apply_tune_internal(arg: &str, ctx: &mut IdleCtx<'_>) -> Result<()
     });
     Ok(())
 }
-

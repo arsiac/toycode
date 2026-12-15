@@ -118,6 +118,4 @@ impl ViewState {
         };
         true
     }
-
 }
-

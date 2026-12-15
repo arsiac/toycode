@@ -1,7 +1,9 @@
 // 键鼠输入路由与快捷键处理。
 
+use super::dialogs::{
+    handle_model_selector_key, handle_resume_selector_key, handle_tune_selector_key,
+};
 use super::*;
-use super::dialogs::{handle_model_selector_key, handle_resume_selector_key, handle_tune_selector_key};
 
 /// 将粘贴文本插入输入框，换行按文本保留而非提交。
 pub(super) fn handle_paste(text: &str, view: &mut ViewState) {
@@ -85,8 +87,8 @@ pub(super) fn handle_mouse(
 /// 复制选中文本，无选择时复制最后一条助手消息，并给出状态提示。
 pub(super) fn copy_selection_or_last(view: &mut ViewState) {
     let width = view.viewport.0 as usize;
-    let text = render::selection_text(view)
-        .or_else(|| render::rendered_last_assistant_text(view, width));
+    let text =
+        render::selection_text(view).or_else(|| render::rendered_last_assistant_text(view, width));
     let Some(text) = text else {
         return;
     };

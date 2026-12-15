@@ -682,8 +682,7 @@ fn word_selection_at_picks_word() {
     view.entries.clear();
     view.entries
         .push(Entry::Assistant("hello world".to_owned()));
-    let selection =
-        word_selection_at(&view, SelectionPoint { line: 0, column: 2 }).expect("word");
+    let selection = word_selection_at(&view, SelectionPoint { line: 0, column: 2 }).expect("word");
     let lines = build_lines(&view, 80);
     let text = line_text(&lines[0]);
     let from = column_to_char_index(&text, selection.anchor.column);
@@ -964,7 +963,11 @@ fn tune_hint_renders_at_popup_bottom() {
             field(TuneFieldKind::ContextWindow, "context_window", "128000"),
             field(TuneFieldKind::MaxTokens, "max_tokens", "16384"),
             field(TuneFieldKind::Reasoning, "reasoning", "true"),
-            field(TuneFieldKind::ReasoningEffort, "reasoning_effort", "(inherit)"),
+            field(
+                TuneFieldKind::ReasoningEffort,
+                "reasoning_effort",
+                "(inherit)",
+            ),
             TuneFieldInfo {
                 kind: TuneFieldKind::Reset,
                 label: "reset to defaults".to_owned(),
@@ -998,7 +1001,10 @@ fn running_title_shows_spinner_turn_and_elapsed() {
     view.run_started_at = Some(Instant::now() - Duration::from_millis(12_300));
     let text = running_title(&view, 40).to_string();
     let frames = ["|", "/", "-", "\\"];
-    assert!(frames.iter().any(|frame| text.contains(frame)), "spinner: {text}");
+    assert!(
+        frames.iter().any(|frame| text.contains(frame)),
+        "spinner: {text}"
+    );
     assert!(text.contains("turn 3"), "turn index: {text}");
     assert!(text.contains("12.3s"), "elapsed seconds: {text}");
 }
@@ -1010,9 +1016,19 @@ fn running_title_has_padding_and_fills_border() {
     view.turn_index = 11;
     view.run_started_at = Some(Instant::now() - Duration::from_millis(99_100));
     let text = running_title(&view, 40).to_string();
-    assert!(text.starts_with("── "), "leading bars before indicator: {text}");
-    assert!(text.contains(" turn 11 99.1s ─"), "padding around content: {text}");
-    assert_eq!(display_width(&text), 40, "title must fill border width: {text}");
+    assert!(
+        text.starts_with("── "),
+        "leading bars before indicator: {text}"
+    );
+    assert!(
+        text.contains(" turn 11 99.1s ─"),
+        "padding around content: {text}"
+    );
+    assert_eq!(
+        display_width(&text),
+        40,
+        "title must fill border width: {text}"
+    );
 }
 
 #[test]
@@ -1069,13 +1085,19 @@ fn draw_embeds_indicator_in_editor_top_border() {
         "indicator must sit on the border line: {border}"
     );
     let frames = ["|", "/", "-", "\\"];
-    assert!(border.starts_with("── "), "leading bars on border: {border}");
+    assert!(
+        border.starts_with("── "),
+        "leading bars on border: {border}"
+    );
     let after_leading: String = border.chars().skip(3).collect();
     assert!(
         frames.iter().any(|frame| after_leading.starts_with(frame)),
         "spinner should follow leading bars: {border}"
     );
-    assert!(border.ends_with('─'), "trailing bars to border end: {border}");
+    assert!(
+        border.ends_with('─'),
+        "trailing bars to border end: {border}"
+    );
     let status_row = row_text(border_row.saturating_sub(1));
     assert!(
         !status_row.contains("turn"),
@@ -1139,8 +1161,15 @@ fn history_cache_reuses_lines_on_cursor_and_scroll() {
     view.scroll_history(3);
     terminal.draw(|frame| draw(frame, &mut view)).unwrap();
 
-    assert_eq!(view.history_revision, revision, "cursor/scroll must not rebuild");
-    assert_eq!(view.history_cache.lines.as_ptr(), cached, "cached lines must be reused");
+    assert_eq!(
+        view.history_revision, revision,
+        "cursor/scroll must not rebuild"
+    );
+    assert_eq!(
+        view.history_cache.lines.as_ptr(),
+        cached,
+        "cached lines must be reused"
+    );
     assert!(view.scroll_offset > 0, "scroll offset should have changed");
 }
 
@@ -1188,8 +1217,14 @@ fn draw_uses_visible_window_without_double_scroll() {
     let top: String = (0..buffer.area.width)
         .map(|x| buffer[(x, 0)].symbol().to_owned())
         .collect();
-    assert!(top.contains("line 5"), "top row should be the line at offset 10: {top}");
-    assert!(!top.contains("line 0"), "offset must not be applied twice: {top}");
+    assert!(
+        top.contains("line 5"),
+        "top row should be the line at offset 10: {top}"
+    );
+    assert!(
+        !top.contains("line 0"),
+        "offset must not be applied twice: {top}"
+    );
 }
 
 #[test]
@@ -1202,7 +1237,8 @@ fn benchmark_cache_hit_vs_forced_rebuild() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     for i in 0..500 {
-        view.entries.push(Entry::Assistant(format!("line {i} with some wide text")));
+        view.entries
+            .push(Entry::Assistant(format!("line {i} with some wide text")));
     }
 
     let mut measure = |view: &mut ViewState, force: bool| {
@@ -1225,7 +1261,8 @@ fn build_lines_and_segment_join_are_line_identical() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     view.entries.push(Entry::User("hi".to_owned()));
-    view.entries.push(Entry::Assistant("**bold** and `code`".to_owned()));
+    view.entries
+        .push(Entry::Assistant("**bold** and `code`".to_owned()));
     view.pending.push_str("- item\n> quote");
     view.set_queued(vec!["q1".to_owned(), "q2".to_owned()]);
 
@@ -1312,7 +1349,10 @@ fn thinking_stream_matches_final_render() {
         .iter()
         .map(|line| format!("{line:?}"))
         .collect();
-    assert_eq!(final_debug, expected_debug, "incremental thinking must match one-shot render");
+    assert_eq!(
+        final_debug, expected_debug,
+        "incremental thinking must match one-shot render"
+    );
 }
 
 #[test]
@@ -1322,18 +1362,15 @@ fn selection_highlight_preserves_span_styles() {
     highlight_selection(
         &mut lines,
         Selection {
-            anchor: SelectionPoint {
-                line: 0,
-                column: 2,
-            },
-            focus: SelectionPoint {
-                line: 0,
-                column: 6,
-            },
+            anchor: SelectionPoint { line: 0, column: 2 },
+            focus: SelectionPoint { line: 0, column: 6 },
         },
     );
     let spans = &lines[0].spans;
-    let bold = spans.iter().find(|s| s.content == "bold").expect("bold span");
+    let bold = spans
+        .iter()
+        .find(|s| s.content == "bold")
+        .expect("bold span");
     assert!(bold.style.add_modifier.contains(Modifier::BOLD));
     assert!(bold.style.add_modifier.contains(Modifier::REVERSED));
     let plain = spans
@@ -1341,7 +1378,10 @@ fn selection_highlight_preserves_span_styles() {
         .find(|s| s.content.contains("plain"))
         .expect("plain span");
     assert!(!plain.style.add_modifier.contains(Modifier::REVERSED));
-    let code = spans.iter().find(|s| s.content == "code").expect("code span");
+    let code = spans
+        .iter()
+        .find(|s| s.content == "code")
+        .expect("code span");
     assert_eq!(code.style.fg, Some(Color::Rgb(255, 200, 120)));
     assert!(!code.style.add_modifier.contains(Modifier::REVERSED));
 }
@@ -1350,14 +1390,12 @@ fn selection_highlight_preserves_span_styles() {
 fn copy_paths_yield_same_rendered_text() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
-    view.entries.push(Entry::Assistant("**bold** and `code`".to_owned()));
+    view.entries
+        .push(Entry::Assistant("**bold** and `code`".to_owned()));
     let width = 40;
     let columns = line_text(&build_lines(&view, width)[0]).len() as u16;
     view.set_selection(Some(Selection {
-        anchor: SelectionPoint {
-            line: 0,
-            column: 0,
-        },
+        anchor: SelectionPoint { line: 0, column: 0 },
         focus: SelectionPoint {
             line: 0,
             column: columns,
@@ -1379,10 +1417,7 @@ fn copy_paths_agree_for_multiline_markdown() {
     let last_index = full.len() - 1;
     let last_column = line_text(&full[last_index]).len() as u16;
     view.set_selection(Some(Selection {
-        anchor: SelectionPoint {
-            line: 0,
-            column: 0,
-        },
+        anchor: SelectionPoint { line: 0, column: 0 },
         focus: SelectionPoint {
             line: last_index,
             column: last_column,
@@ -1408,10 +1443,8 @@ fn pending_uses_same_style_as_final_assistant() {
     let final_lines = build_lines(&final_view, 40);
 
     assert_eq!(streaming_lines.len(), final_lines.len());
-    for (index, (streaming_line, final_line)) in streaming_lines
-        .iter()
-        .zip(final_lines.iter())
-        .enumerate()
+    for (index, (streaming_line, final_line)) in
+        streaming_lines.iter().zip(final_lines.iter()).enumerate()
     {
         assert_eq!(
             format!("{streaming_line:?}"),
@@ -1420,4 +1453,3 @@ fn pending_uses_same_style_as_final_assistant() {
         );
     }
 }
-

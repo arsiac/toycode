@@ -1,9 +1,9 @@
 //! 模型目录快照、候选选择与运行时切换。
 
+use crate::tune::apply_all_overrides;
 use tc_ai::{DiscoveredModel, Model, OpenAiProtocol, OpenAiProvider};
 use tc_config::{self, Config, DefaultConfig, Env, ModelOverride, ProviderEntry};
 use tc_core::AgentEvent;
-use crate::tune::apply_all_overrides;
 use tc_tui::{ModelChoiceInfo, ModelUi};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -349,8 +349,7 @@ pub(crate) async fn apply_model_command(
         open_model_selector(ctx.choices, ctx.model, "", &status, ctx.model_ui_tx);
         return None;
     }
-    let choice =
-        cached.or_else(|| tc_config::find_model_choice(ctx.choices, arg).ok().cloned());
+    let choice = cached.or_else(|| tc_config::find_model_choice(ctx.choices, arg).ok().cloned());
     match choice {
         Some(choice) => match runtime_from_choice(&choice) {
             Ok((next_provider, next_model)) => {

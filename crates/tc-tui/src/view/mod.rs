@@ -234,7 +234,6 @@ impl ViewState {
         view
     }
 
-
     /// 设置状态栏瞬时提示，覆盖旧的提示。
     pub fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
@@ -288,6 +287,4 @@ impl ViewState {
     pub(crate) fn needs_periodic_redraw(&self) -> bool {
         self.running || self.notice.is_some() || self.has_live_elapsed_tool()
     }
-
 }
-

@@ -101,8 +101,7 @@ impl TuneState {
 
     /// 清空当前模型的思考等级，使其回落继承值。
     pub(crate) fn clear_effort(&mut self, provider: &str, model_id: &str) -> String {
-        self.entry_mut(provider, model_id)
-            .reasoning_effort = Some(String::new());
+        self.entry_mut(provider, model_id).reasoning_effort = Some(String::new());
         "reasoning_effort cleared".to_owned()
     }
 
@@ -324,7 +323,6 @@ pub(crate) fn commit(ctx: &mut CommitCtx<'_>) {
     });
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,7 +334,10 @@ mod tests {
     #[test]
     fn tune_arg_recognizes_commands() {
         assert_eq!(tune_arg("tune"), Some(""));
-        assert_eq!(tune_arg("tune context_window=100"), Some("context_window=100"));
+        assert_eq!(
+            tune_arg("tune context_window=100"),
+            Some("context_window=100")
+        );
         assert_eq!(tune_arg("tune-toggle"), Some("tune-toggle"));
         assert_eq!(tune_arg("tunes"), None);
     }
@@ -394,10 +395,15 @@ mod tests {
         assert!(message.contains("reasoning_effort = low"));
         assert_eq!(state.overrides().len(), 1);
         assert_eq!(state.overrides()[0].context_window, Some(200000));
-        assert_eq!(state.overrides()[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(
+            state.overrides()[0].reasoning_effort.as_deref(),
+            Some("low")
+        );
 
         let before = state.clone();
-        assert!(apply_text_command("reasoning=true context_window=bad", "p", "m", &mut state).is_err());
+        assert!(
+            apply_text_command("reasoning=true context_window=bad", "p", "m", &mut state).is_err()
+        );
         assert_eq!(state.overrides(), before.overrides(), "no partial mutation");
     }
 
@@ -516,10 +522,22 @@ mod tests {
             reasoning_effort: Some(String::new()),
         };
         let merged = tc_config::effective_overrides(&[config], &[cmd]);
-        assert_eq!(field_source(&merged, "p", "m", TuneFieldKind::ContextWindow), "cfg");
-        assert_eq!(field_source(&merged, "p", "m", TuneFieldKind::Reasoning), "cmd");
-        assert_eq!(field_source(&merged, "p", "m", TuneFieldKind::ReasoningEffort), "cmd");
-        assert_eq!(field_source(&merged, "p", "other", TuneFieldKind::Reasoning), "inherited");
+        assert_eq!(
+            field_source(&merged, "p", "m", TuneFieldKind::ContextWindow),
+            "cfg"
+        );
+        assert_eq!(
+            field_source(&merged, "p", "m", TuneFieldKind::Reasoning),
+            "cmd"
+        );
+        assert_eq!(
+            field_source(&merged, "p", "m", TuneFieldKind::ReasoningEffort),
+            "cmd"
+        );
+        assert_eq!(
+            field_source(&merged, "p", "other", TuneFieldKind::Reasoning),
+            "inherited"
+        );
     }
 
     #[test]
@@ -584,7 +602,10 @@ mod tests {
             base_model: base.clone(),
             model: base.clone(),
         }];
-        assert_eq!(choices[0].model, choices[0].base_model, "discovered is pure base");
+        assert_eq!(
+            choices[0].model, choices[0].base_model,
+            "discovered is pure base"
+        );
         let config_override = ModelOverride {
             provider: "p".to_owned(),
             model: "late".to_owned(),

@@ -12,8 +12,8 @@ use super::{
     CONFIG_FILE, Config, ConfigError, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_DAYS,
     DEFAULT_LOG_LEVEL, DEFAULT_MAX_TOKENS, DEFAULT_PROVIDER_TIMEOUT_SECS, DEFAULT_REASONING,
     DEFAULT_SESSION_KEEP_DAYS, DEFAULT_SHOW_THINKING, DefaultConfig, DisplayConfig, LoggingConfig,
-    ModelEntry, ModelOverride,
-    OverrideSource, PARAMS_FILE, Profile, ProviderEntry, SessionConfig, ToolsConfig,
+    ModelEntry, ModelOverride, OverrideSource, PARAMS_FILE, Profile, ProviderEntry, SessionConfig,
+    ToolsConfig,
 };
 
 /// 在候选目录中查找并加载第一份存在的配置；没有配置时生成默认配置。
@@ -303,9 +303,7 @@ pub fn save_overrides(profile: Profile, env: &super::Env, overrides: &[ModelOver
             reasoning_effort: item.reasoning_effort.clone(),
         })
         .collect();
-    let params = RawParams {
-        override_: items,
-    };
+    let params = RawParams { override_: items };
     let text = match toml::to_string(&params) {
         Ok(text) => text,
         Err(error) => {
@@ -959,7 +957,8 @@ context_window = 0
         let root = temp_dir("config-override");
         let dir = root.join(".dev/config");
         fs::create_dir_all(&dir).unwrap();
-        let text = format!(r#"
+        let text = format!(
+            r#"
 {MULTI}
 
 [[override]]
@@ -969,7 +968,8 @@ context_window = 200000
 max_tokens = 16384
 reasoning = false
 reasoning_effort = "low"
-"#);
+"#
+        );
         fs::write(dir.join(CONFIG_FILE), text).unwrap();
         let config = load(Profile::Dev, &dev_env(&root)).unwrap();
         assert_eq!(config.overrides.len(), 1);
@@ -989,14 +989,16 @@ reasoning_effort = "low"
         let root = temp_dir("max-tokens-only-override");
         let dir = root.join(".dev/config");
         fs::create_dir_all(&dir).unwrap();
-        let text = format!(r#"
+        let text = format!(
+            r#"
 {MULTI}
 
 [[override]]
 provider = "local"
 model = "qwen"
 max_tokens = 4096
-"#);
+"#
+        );
         fs::write(dir.join(CONFIG_FILE), text).unwrap();
         let config = load(Profile::Dev, &dev_env(&root)).unwrap();
         assert_eq!(config.overrides.len(), 1);
@@ -1031,14 +1033,16 @@ max_tokens = 0
             Err(ConfigError::InvalidMaxTokens)
         ));
 
-        let override_zero = format!(r#"
+        let override_zero = format!(
+            r#"
 {MULTI}
 
 [[override]]
 provider = "local"
 model = "qwen"
 max_tokens = 0
-"#);
+"#
+        );
         fs::write(dir.join(CONFIG_FILE), override_zero).unwrap();
         assert!(matches!(
             load(Profile::Dev, &dev_env(&root)),
@@ -1052,7 +1056,8 @@ max_tokens = 0
         let root = temp_dir("override-invalid");
         let dir = root.join(".dev/config");
         fs::create_dir_all(&dir).unwrap();
-        let duplicate = format!(r#"
+        let duplicate = format!(
+            r#"
 {MULTI}
 
 [[override]]
@@ -1064,21 +1069,24 @@ context_window = 1
 provider = "local"
 model = "qwen"
 reasoning = true
-"#);
+"#
+        );
         fs::write(dir.join(CONFIG_FILE), duplicate).unwrap();
         assert!(matches!(
             load(Profile::Dev, &dev_env(&root)),
             Err(ConfigError::DuplicateOverride(_, _))
         ));
 
-        let missing = format!(r#"
+        let missing = format!(
+            r#"
 {MULTI}
 
 [[override]]
 provider = "absent"
 model = "m"
 reasoning = true
-"#);
+"#
+        );
         fs::write(dir.join(CONFIG_FILE), missing).unwrap();
         assert!(matches!(
             load(Profile::Dev, &dev_env(&root)),
@@ -1189,5 +1197,4 @@ model = "m2"
             reasoning_effort: Some("low".to_owned()),
         }
     }
-
 }

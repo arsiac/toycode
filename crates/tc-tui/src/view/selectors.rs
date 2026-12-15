@@ -1,7 +1,7 @@
 // 三个选择器的状态与交互。
 
-use super::*;
 use super::entries::entries_from_history;
+use super::*;
 
 pub(crate) struct ModelSelectorState {
     /// 已排序的全部候选。
@@ -340,6 +340,4 @@ impl ViewState {
     pub fn close_tune_selector(&mut self) {
         self.tune_selector = None;
     }
-
 }
-

@@ -15,9 +15,10 @@ pub(super) fn spawn_compact<P: tc_ai::Provider + Clone + 'static>(
     let provider = provider.clone();
     let model = model.clone();
     tokio::spawn(async move {
-        let result = crate::compact::compact(&provider, &model, &snapshot, previous.as_deref(), cancel)
-            .await
-            .map_err(|error| error.to_string());
+        let result =
+            crate::compact::compact(&provider, &model, &snapshot, previous.as_deref(), cancel)
+                .await
+                .map_err(|error| error.to_string());
         let _ = result_tx.send(result);
     });
 }
@@ -58,4 +59,3 @@ pub(super) fn apply_compact_summary(
         }
     }
 }
-
