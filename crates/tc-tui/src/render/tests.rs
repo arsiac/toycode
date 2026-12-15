@@ -178,6 +178,58 @@ fn completion_renders_selected_item_in_scrolled_window() {
 }
 
 #[test]
+fn completion_renders_command_description() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.suggestions = vec!["/plan".to_owned()];
+    view.completion_open = true;
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("/plan") && row.contains("Toggle read-only plan mode")),
+        "command name and description should be visible: {rows:?}"
+    );
+}
+
+#[test]
+fn completion_truncates_description_to_window_width() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.suggestions = vec!["/plan".to_owned()];
+    view.completion_open = true;
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("/plan") && row.contains("Toggle read-only")),
+        "command name and description head should be visible: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("plan mode")),
+        "description tail should be truncated, not wrapped: {rows:?}"
+    );
+}
+
+#[test]
 fn notice_renders_in_status_strip_not_transcript() {
     use ratatui::{Terminal, backend::TestBackend};
 

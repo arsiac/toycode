@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod completion;
+pub(crate) use completion::command_description;
 mod entries;
 mod events;
 mod history;

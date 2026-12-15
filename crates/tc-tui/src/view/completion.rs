@@ -8,6 +8,23 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "/lineage",
 ];
 
+/// 返回内置命令的补全说明；未知命令返回空串。
+pub(crate) fn command_description(name: &str) -> &'static str {
+    match name {
+        "/plan" => "Toggle read-only plan mode",
+        "/new" => "Start a new session (current stays on disk)",
+        "/resume" => "Browse and restore a previous session",
+        "/compact" => "Compact context to free tokens",
+        "/model" => "Switch model or open model picker",
+        "/tune" => "Adjust settings or open tune dialog",
+        "/editor" => "Edit input in external editor",
+        "/quit" | "/exit" => "Exit toycode (alias: /quit and /exit)",
+        "/fork" => "Fork a new session from here",
+        "/lineage" => "Show this session's fork lineage",
+        _ => "",
+    }
+}
+
 /// 命令匹配打分：前缀优于子串，子串优于子序列。
 pub(super) fn command_match_score(name: &str, prefix: &str) -> Option<usize> {
     let bare = name.strip_prefix('/').unwrap_or(name);

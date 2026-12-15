@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::view::{
     Entry, MAX_COMPLETION_VISIBLE, MAX_MODEL_VISIBLE, ScrollState, Selection, SelectionPoint,
-    ViewState,
+    ViewState, command_description,
 };
 
 mod dialogs;
@@ -174,6 +174,7 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
     };
     frame.render_widget(&view.textarea, textarea_area);
     if view.completion_open {
+        let width = completion.width as usize;
         let items: Vec<Line<'static>> = view
             .suggestions
             .iter()
@@ -189,7 +190,14 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
-                Line::from(Span::styled(format!("{prefix}{name}"), style))
+                // 正常宽度下命令名与箭头完整，仅说明按剩余窗口宽度硬截断。
+                let head = format!("{prefix}{name}  ");
+                let desc_width = width.saturating_sub(display_width(&head));
+                let desc = truncate_display_width(command_description(name), desc_width);
+                Line::from(vec![
+                    Span::styled(head, style),
+                    Span::styled(desc, Style::default().fg(Color::DarkGray)),
+                ])
             })
             .collect();
         frame.render_widget(Paragraph::new(items), completion);

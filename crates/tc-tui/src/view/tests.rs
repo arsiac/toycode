@@ -10,6 +10,38 @@ fn builtin_commands_include_fork_lineage_and_editor() {
 }
 
 #[test]
+fn command_descriptions_match_spec() {
+    // 测试即规格：逐项精确断言说明文案，漏配与配错都会失败。
+    const EXPECTED: &[(&str, &str)] = &[
+        ("/plan", "Toggle read-only plan mode"),
+        ("/new", "Start a new session (current stays on disk)"),
+        ("/resume", "Browse and restore a previous session"),
+        ("/compact", "Compact context to free tokens"),
+        ("/model", "Switch model or open model picker"),
+        ("/tune", "Adjust settings or open tune dialog"),
+        ("/editor", "Edit input in external editor"),
+        ("/quit", "Exit toycode (alias: /quit and /exit)"),
+        ("/exit", "Exit toycode (alias: /quit and /exit)"),
+        ("/fork", "Fork a new session from here"),
+        ("/lineage", "Show this session's fork lineage"),
+    ];
+    for name in BUILTIN_COMMANDS {
+        assert!(
+            EXPECTED.iter().any(|(expected, _)| expected == name),
+            "no description spec for {name}"
+        );
+    }
+    for &(name, desc) in EXPECTED {
+        assert_eq!(
+            command_description(name),
+            desc,
+            "description mismatch for {name}"
+        );
+    }
+    assert_eq!(command_description("/unknown"), "");
+}
+
+#[test]
 fn applies_message_and_tool_events() {
     let mut view = ViewState::new("/work", true);
     view.apply_event(AgentEvent::MessageUpdate {
