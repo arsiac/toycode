@@ -107,18 +107,21 @@ pub(super) fn find_tool_mut<'a>(entries: &'a mut [Entry], id: &str) -> Option<&'
 impl ViewState {
     /// 追加一条用户消息并跟随到底部。
     pub fn push_user(&mut self, text: impl Into<String>) {
+        self.invalidate_history();
         self.entries.push(Entry::User(text.into()));
         self.scroll = ScrollState::Follow;
     }
 
     /// 追加错误提示并滚到末尾。
     pub fn push_error(&mut self, text: impl Into<String>) {
+        self.invalidate_history();
         self.entries.push(Entry::Error(text.into()));
         self.scroll = ScrollState::Follow;
     }
 
     /// 追加一般信息，按行拆分为多条记录。
     pub fn push_info(&mut self, text: impl Into<String>) {
+        self.invalidate_history();
         for line in text.into().lines() {
             self.entries.push(Entry::Info(line.to_owned()));
         }
@@ -131,6 +134,7 @@ impl ViewState {
         if text.is_empty() {
             return;
         }
+        self.invalidate_history();
         self.entries.push(Entry::Info(text));
         self.scroll = ScrollState::Follow;
     }
@@ -141,6 +145,7 @@ impl ViewState {
         if text.is_empty() {
             return;
         }
+        self.invalidate_history();
         self.entries.push(Entry::Warning(text));
         self.scroll = ScrollState::Follow;
     }

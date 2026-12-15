@@ -547,6 +547,27 @@ fn tune_selector_esc_cancels_edit_then_closes() {
 }
 
 #[test]
+fn mouse_move_does_not_request_redraw_but_scroll_does() {
+    let mut view = ViewState::new("/work", true);
+    let mut gesture = SelectionGesture::new();
+    let mut auto_scroll = None;
+    let moved = MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 3,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!handle_mouse(moved, &mut view, &mut gesture, &mut auto_scroll));
+    let scroll = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 3,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_mouse(scroll, &mut view, &mut gesture, &mut auto_scroll));
+}
+
+#[test]
 fn tune_selector_update_refreshes_fields() {
     let mut view = ViewState::new("/work", true);
     view.apply_tune_ui(TuneUi::Open {

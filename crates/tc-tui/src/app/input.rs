@@ -13,27 +13,31 @@ pub(super) fn handle_paste(text: &str, view: &mut ViewState) {
 }
 
 /// 处理鼠标事件：滚轮滚动，左键拖拽/多击选择并复制。
+/// 返回视图是否实际变化，供调用方决定是否请求重绘（避免 Moved 空转）。
 pub(super) fn handle_mouse(
     mouse: MouseEvent,
     view: &mut ViewState,
     gesture: &mut SelectionGesture,
     auto_scroll: &mut Option<(i8, u16, u16)>,
-) {
+) -> bool {
+    let mut changed = false;
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             view.scroll_history_wheel(true);
-            return;
+            return true;
         }
         MouseEventKind::ScrollDown => {
             view.scroll_history_wheel(false);
-            return;
+            return true;
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if view.resume_selector.is_none()
                 && view.model_selector.is_none()
                 && view.tune_selector.is_none()
             {
+                let before = view.selection;
                 view.begin_selection(mouse.column, mouse.row);
+                changed = view.selection != before;
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
@@ -41,6 +45,7 @@ pub(super) fn handle_mouse(
                 view.update_selection_focus_clamped(mouse.column, mouse.row);
                 let direction = view.edge_direction(mouse.row);
                 *auto_scroll = (direction != 0).then_some((direction, mouse.column, mouse.row));
+                changed = true;
             }
         }
         MouseEventKind::Up(MouseButton::Left) => {
@@ -50,14 +55,16 @@ pub(super) fn handle_mouse(
             match detected {
                 Gesture::DragRelease => {
                     copy_selection_or_last(view);
+                    changed = true;
                 }
                 Gesture::MultiClick { column, row, .. } => {
                     if let Some(point) = view.point_from_screen(column, row)
                         && let Some(selection) = render::word_selection_at(view, point)
                     {
-                        view.selection = Some(selection);
+                        view.set_selection(Some(selection));
                     }
                     copy_selection_or_last(view);
+                    changed = true;
                 }
                 Gesture::None => {}
             }
@@ -72,6 +79,7 @@ pub(super) fn handle_mouse(
     ) {
         gesture.feed(mouse, std::time::Instant::now());
     }
+    changed
 }
 
 /// 复制选中文本，无选择时复制最后一条助手消息，并给出状态提示。

@@ -16,6 +16,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use ratatui::backend::CrosstermBackend;
 use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use tracing::debug;
 
 use crate::EditorUi;
@@ -63,7 +64,9 @@ pub async fn run_tui(mut mailbox: UiMailbox, env: TuiEnv) -> io::Result<()> {
     let mut view = ViewState::new(env.cwd.as_str(), env.show_thinking);
     let mut keys: Option<EventStream> = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut scroll_tick = tokio::time::interval(Duration::from_millis(50));
+    scroll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut gesture = SelectionGesture::new();
     // 拖拽期间边缘自动滚动的方向与指针位置。
     let mut auto_scroll: Option<(i8, u16, u16)> = None;
@@ -79,15 +82,36 @@ pub async fn run_tui(mut mailbox: UiMailbox, env: TuiEnv) -> io::Result<()> {
     loop {
         tokio::select! {
             event = mailbox.events.recv() => match event {
-                Some(event) => view.apply_event(event),
+                Some(event) => {
+                    view.apply_event(event);
+                    view.dirty = true;
+                }
                 None => break,
             },
-            Some(active) = mailbox.status.recv() => view.active_tools = active,
-            Some(notice) = mailbox.notices.recv() => view.push_error(notice),
-            Some(text) = mailbox.user_messages.recv() => view.push_user(text),
-            Some(ui) = mailbox.session_ui.recv() => view.apply_session_ui(ui),
-            Some(ui) = mailbox.resume_ui.recv() => view.apply_resume_ui(ui),
-            Some(ui) = mailbox.tune_ui.recv() => view.apply_tune_ui(ui),
+            Some(active) = mailbox.status.recv() => {
+                view.active_tools = active;
+                view.dirty = true;
+            },
+            Some(notice) = mailbox.notices.recv() => {
+                view.push_error(notice);
+                view.dirty = true;
+            },
+            Some(text) = mailbox.user_messages.recv() => {
+                view.push_user(text);
+                view.dirty = true;
+            },
+            Some(ui) = mailbox.session_ui.recv() => {
+                view.apply_session_ui(ui);
+                view.dirty = true;
+            },
+            Some(ui) = mailbox.resume_ui.recv() => {
+                view.apply_resume_ui(ui);
+                view.dirty = true;
+            },
+            Some(ui) = mailbox.tune_ui.recv() => {
+                view.apply_tune_ui(ui);
+                view.dirty = true;
+            },
             Some(EditorUi::Open) = mailbox.editor_ui.recv() => {
                 if let Err(error) =
                     open_external_editor(&mut terminal, &mut view, &mut keys, &env.cache_dir)
@@ -95,46 +119,81 @@ pub async fn run_tui(mut mailbox: UiMailbox, env: TuiEnv) -> io::Result<()> {
                     result = Err(error);
                     break;
                 }
+                view.dirty = true;
             }
-            Some(info) = mailbox.footer_info.recv() => view.footer = info,
-            Some(text) = mailbox.model_info.recv() => view.push_info(text),
-            Some(message) = mailbox.model_ui.recv() => view.apply_model_ui(message),
-            Some(running) = mailbox.run_state.recv() => view.set_running(running),
-            Some(text) = mailbox.hints.recv() => view.set_notice(text),
-            Some(list) = mailbox.queued.recv() => view.set_queued(list),
+            Some(info) = mailbox.footer_info.recv() => {
+                view.footer = info;
+                view.dirty = true;
+            },
+            Some(text) = mailbox.model_info.recv() => {
+                view.push_info(text);
+                view.dirty = true;
+            },
+            Some(message) = mailbox.model_ui.recv() => {
+                view.apply_model_ui(message);
+                view.dirty = true;
+            },
+            Some(running) = mailbox.run_state.recv() => {
+                view.set_running(running);
+                view.dirty = true;
+            },
+            Some(text) = mailbox.hints.recv() => {
+                view.set_notice(text);
+                view.dirty = true;
+            },
+            Some(list) = mailbox.queued.recv() => {
+                view.set_queued(list);
+                view.dirty = true;
+            },
             Some(event) = next_key(&mut keys) => match event {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                     match handle_key(key, &mut view, &mailbox.input) {
                         Ok(true) => break,
-                        Ok(false) => {}
+                        Ok(false) => view.dirty = true,
                         Err(error) => {
                             result = Err(error);
                             break;
                         }
                     }
                 }
-                Ok(Event::Mouse(mouse)) => handle_mouse(mouse, &mut view, &mut gesture, &mut auto_scroll),
-                Ok(Event::Paste(text)) => handle_paste(&text, &mut view),
+                Ok(Event::Mouse(mouse)) => {
+                    if handle_mouse(mouse, &mut view, &mut gesture, &mut auto_scroll) {
+                        view.dirty = true;
+                    }
+                }
+                Ok(Event::Paste(text)) => {
+                    handle_paste(&text, &mut view);
+                    view.dirty = true;
+                }
+                Ok(Event::Resize(..)) => view.dirty = true,
                 _ => {}
             },
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_ok() && handle_ctrl_c(&mut view, &mailbox.input) {
                     break;
                 }
+                view.dirty = true;
             },
             _ = scroll_tick.tick() => {
                 if let Some((direction, column, row)) = auto_scroll
                     && view.scroll_selection(direction as isize)
                 {
                     view.update_selection_focus_clamped(column, row);
+                    view.dirty = true;
                 }
             }
             _ = tick.tick() => {
-                if let Err(error) = terminal.draw(|frame| render::draw(frame, &mut view)) {
-                    result = Err(error);
-                    break;
+                if view.needs_periodic_redraw() {
+                    view.dirty = true;
                 }
             }
+        }
+        if view.dirty {
+            if let Err(error) = terminal.draw(|frame| render::draw(frame, &mut view)) {
+                result = Err(error);
+                break;
+            }
+            view.dirty = false;
         }
     }
 

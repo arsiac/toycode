@@ -3,25 +3,31 @@
 use super::*;
 
 impl ViewState {
+    /// 设置历史区文本选择，并使历史行缓存失效。
+    pub(crate) fn set_selection(&mut self, selection: Option<Selection>) {
+        self.selection = selection;
+        self.invalidate_history();
+    }
+
     /// 以屏幕绝对坐标建立选择锚点；抽屉打开或坐标不在历史区内时不建立。
     pub(crate) fn begin_selection(&mut self, column: u16, row: u16) -> bool {
         if self.preview_entries.is_some() {
-            self.selection = None;
+            self.set_selection(None);
             return false;
         }
         let Some(point) = self.point_from_screen(column, row) else {
             return false;
         };
-        self.selection = Some(Selection {
+        self.set_selection(Some(Selection {
             anchor: point,
             focus: point,
-        });
+        }));
         true
     }
 
     /// 清除历史区文本选择。
     pub(crate) fn clear_selection(&mut self) {
-        self.selection = None;
+        self.set_selection(None);
     }
 
     /// 取最后一条助手消息文本，用于无选择时的复制。
@@ -71,8 +77,15 @@ impl ViewState {
         let Some(point) = self.clamped_point_from_screen(column, row) else {
             return;
         };
-        if let Some(selection) = self.selection.as_mut() {
-            selection.focus = point;
+        let changed = match self.selection.as_mut() {
+            Some(selection) if selection.focus != point => {
+                selection.focus = point;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.invalidate_history();
         }
     }
 

@@ -289,6 +289,7 @@ impl ViewState {
     pub fn apply_resume_ui(&mut self, message: ResumeUi) {
         match message {
             ResumeUi::Open { sessions, status } => {
+                self.invalidate_history();
                 self.close_completion();
                 self.close_model_selector();
                 let saved_scroll = self.scroll;
@@ -300,6 +301,7 @@ impl ViewState {
                 if self.resume_selector.is_none() {
                     return;
                 }
+                self.invalidate_history();
                 let (entries, _) = entries_from_history(messages, self.show_thinking);
                 self.preview_entries = Some(entries);
                 self.scroll = ScrollState::Follow;
@@ -311,6 +313,7 @@ impl ViewState {
     /// 关闭会话恢复抽屉，恢复原来的历史画面。
     pub fn close_resume_selector(&mut self) {
         if let Some(selector) = self.resume_selector.take() {
+            self.invalidate_history();
             self.preview_entries = None;
             self.scroll = selector.saved_scroll;
         }

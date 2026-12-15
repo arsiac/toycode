@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// 历史行渲染缓存：版本号与宽度匹配时复用，避免每帧重建整段历史。
+#[derive(Default)]
+pub(crate) struct HistoryCache {
+    /// 对应的历史行内容版本号。
+    pub(crate) revision: u64,
+    /// 构建时的历史区宽度。
+    pub(crate) width: usize,
+    /// 已完成折行与选择高亮的历史行。
+    pub(crate) lines: Vec<Line<'static>>,
+    /// 历史行总数，用于滚动计算。
+    pub(crate) total: usize,
+}
+
 /// 在 transcript 最右一列绘制滚动条。
 pub(super) fn draw_scrollbar(frame: &mut Frame, area: Rect, visible: usize, total: usize, offset: usize) {
     let height = area.height as usize;

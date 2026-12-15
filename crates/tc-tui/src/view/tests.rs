@@ -725,3 +725,94 @@ fn set_running_manages_timer_start_and_stop() {
     assert!(!view.running);
     assert_eq!(view.run_started_at, None, "stop should clear start instant");
 }
+
+#[test]
+fn invalidate_history_bumps_revision_and_marks_dirty() {
+    let mut view = ViewState::new("/work", true);
+    view.dirty = false;
+    let before = view.history_revision;
+    view.invalidate_history();
+    assert_eq!(view.history_revision, before + 1);
+    assert!(view.dirty, "invalidation must request a redraw");
+}
+
+#[test]
+fn history_events_invalidate_but_status_events_do_not() {
+    let mut view = ViewState::new("/work", true);
+    let before = view.history_revision;
+    view.apply_event(AgentEvent::AgentStart);
+    assert_eq!(view.history_revision, before, "status-only event keeps history cache");
+
+    view.apply_event(AgentEvent::MessageUpdate {
+        text: "stream".into(),
+        thinking: false,
+    });
+    assert!(view.history_revision > before, "pending text is part of history lines");
+    let after_pending = view.history_revision;
+    view.apply_event(AgentEvent::ToolExecutionStart {
+        id: "t1".into(),
+        name: "read".into(),
+        arguments: serde_json::Value::Null,
+    });
+    assert!(view.history_revision > after_pending);
+}
+
+#[test]
+fn push_and_selection_mutators_invalidate_history() {
+    let mut view = ViewState::new("/work", true);
+    let revision = view.history_revision;
+    view.push_user("hello");
+    assert!(view.history_revision > revision);
+    let revision = view.history_revision;
+    view.set_queued(vec!["queued".into()]);
+    assert!(view.history_revision > revision);
+    let revision = view.history_revision;
+    view.set_selection(Some(Selection {
+        anchor: SelectionPoint { line: 0, column: 1 },
+        focus: SelectionPoint { line: 0, column: 3 },
+    }));
+    assert!(view.history_revision > revision);
+}
+
+#[test]
+fn live_elapsed_tool_detection_excludes_replayed_and_shell_tools() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    assert!(!view.has_live_elapsed_tool());
+    view.entries.push(Entry::Tool {
+        id: "t1".into(),
+        name: "read".into(),
+        arguments: serde_json::Value::Null,
+        output: String::new(),
+        is_error: false,
+        finished: false,
+        started_at: None,
+        duration_ms: None,
+        expanded: false,
+    });
+    assert!(
+        !view.has_live_elapsed_tool(),
+        "replayed tool with no start time renders no live elapsed"
+    );
+    let Entry::Tool { started_at, .. } = &mut view.entries[0] else {
+        panic!("tool entry expected");
+    };
+    *started_at = Some(Instant::now());
+    assert!(view.has_live_elapsed_tool());
+    let Entry::Tool { name, .. } = &mut view.entries[0] else {
+        panic!("tool entry expected");
+    };
+    *name = "bash".into();
+    assert!(!view.has_live_elapsed_tool(), "shell tools render no timing");
+}
+
+#[test]
+fn periodic_redraw_tracks_running_notice_and_live_tool() {
+    let mut view = ViewState::new("/work", true);
+    assert!(!view.needs_periodic_redraw());
+    view.set_running(true);
+    assert!(view.needs_periodic_redraw());
+    view.set_running(false);
+    view.set_notice("Copied");
+    assert!(view.needs_periodic_redraw());
+}

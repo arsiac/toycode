@@ -6,6 +6,7 @@ use super::entries::entries_from_history;
 impl ViewState {
     /// 更新运行中排队消息列表。
     pub fn set_queued(&mut self, queued: Vec<String>) {
+        self.invalidate_history();
         self.queued = queued;
     }
 
@@ -23,6 +24,7 @@ impl ViewState {
 
     /// 重置为新会话：清空 transcript 与状态，显示与启动一致的欢迎信息。
     pub fn reset_session(&mut self) {
+        self.invalidate_history();
         self.close_completion();
         self.close_model_selector();
         self.close_resume_selector();
@@ -63,6 +65,7 @@ impl ViewState {
 
     /// 回放恢复会话的历史消息。
     pub fn push_history(&mut self, messages: Vec<AgentMessage>) {
+        self.invalidate_history();
         let (entries, usage) = entries_from_history(messages, self.show_thinking);
         // 回放最近一次非零 usage，使 -c 恢复后 footer 计数与上下文一致。
         if usage.total() > 0 {
@@ -117,6 +120,7 @@ impl ViewState {
             .find(|entry| matches!(entry, Entry::Thinking { .. }))
         {
             *expanded = !*expanded;
+            self.invalidate_history();
         }
     }
 
@@ -129,6 +133,7 @@ impl ViewState {
             .find(|entry| matches!(entry, Entry::Tool { .. }))
         {
             *expanded = !*expanded;
+            self.invalidate_history();
         }
     }
 

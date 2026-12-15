@@ -10,6 +10,7 @@ use tc_core::model::{ContentBlock, Usage};
 use tc_core::{AgentEvent, AgentMessage};
 use tracing::{debug, info};
 
+use crate::render::HistoryCache;
 use crate::{
     FooterInfo, ModelChoiceInfo, ModelUi, ResumeUi, SessionPreviewInfo, SessionUi, TuneFieldInfo,
     TuneFieldKind, TuneUi,
@@ -167,6 +168,12 @@ pub struct ViewState {
     pub(crate) history_max_scroll: usize,
     /// 历史区文本选择；仅在抽屉关闭时可建立。
     pub(crate) selection: Option<Selection>,
+    /// 是否有待绘制的帧；影响画面的变更都会置位。
+    pub(crate) dirty: bool,
+    /// 历史行内容版本号，变更时递增使渲染缓存失效。
+    pub(crate) history_revision: u64,
+    /// 历史行渲染缓存，由 render 层填充与读取。
+    pub(crate) history_cache: HistoryCache,
 }
 
 /// 把历史消息转换为可渲染条目，返回最近一次非零用量。
@@ -215,6 +222,9 @@ impl ViewState {
             history_origin: (0, 0),
             history_max_scroll: 0,
             selection: None,
+            dirty: true,
+            history_revision: 0,
+            history_cache: HistoryCache::default(),
         };
         view.entries.push(Entry::Help(WELCOME_TEXT.to_owned()));
         view
@@ -246,6 +256,33 @@ impl ViewState {
             self.run_started_at = None;
         }
         self.running = running;
+    }
+
+    /// 标记历史行内容已变更：递增版本号并请求重绘。
+    pub(crate) fn invalidate_history(&mut self) {
+        self.history_revision = self.history_revision.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    /// 是否存在正在显示、按时间变化的工具耗时。
+    pub(crate) fn has_live_elapsed_tool(&self) -> bool {
+        let entries = self.preview_entries.as_deref().unwrap_or(&self.entries);
+        entries.iter().any(|entry| {
+            matches!(
+                entry,
+                Entry::Tool {
+                    finished: false,
+                    started_at: Some(_),
+                    name,
+                    ..
+                } if name != "bash" && name != "powershell"
+            )
+        })
+    }
+
+    /// 是否需要由周期 tick 驱动重绘（转圈、耗时、notice 过期、工具 Elapsed）。
+    pub(crate) fn needs_periodic_redraw(&self) -> bool {
+        self.running || self.notice.is_some() || self.has_live_elapsed_tool()
     }
 
 }

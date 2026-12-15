@@ -1,6 +1,7 @@
 //! 差量渲染：按状态绘制 transcript 与底部 dock。
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::trace;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -28,6 +29,8 @@ mod tests;
 use dialogs::*;
 use footer::*;
 use history::*;
+
+pub(crate) use history::HistoryCache;
 use status::*;
 use text::*;
 use tool::*;
@@ -36,6 +39,7 @@ pub(crate) use selection::{highlight_selection, selection_text, word_selection_a
 
 /// 绘制一帧。
 pub fn draw(frame: &mut Frame, view: &mut ViewState) {
+    let frame_start = Instant::now();
     let completion_height = if view.completion_open {
         view.suggestions
             .len()
@@ -76,13 +80,33 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         (transcript, None)
     };
 
-    let text_width = history_area.width;
-    // 抽屉打开时 preview_entries 替代 transcript，但始终用同一套历史渲染，保留背景与颜色。
-    let mut lines = build_lines(view, text_width as usize);
-    if let Some(selection) = view.selection {
-        highlight_selection(&mut lines, selection);
+    let notice = view.notice_text().map(str::to_owned);
+    let text_width = history_area.width as usize;
+    // 内容版本或宽度变化、或存在会变化的 Elapsed 时重建；滚动与光标移动命中缓存。
+    let mut cache_hit = true;
+    if view.history_cache.revision != view.history_revision
+        || view.history_cache.width != text_width
+        || view.has_live_elapsed_tool()
+    {
+        cache_hit = false;
+        // 抽屉打开时 preview_entries 替代 transcript，但始终用同一套历史渲染，保留背景与颜色。
+        let rebuild_start = Instant::now();
+        let revision = view.history_revision;
+        let mut lines = build_lines(view, text_width);
+        if let Some(selection) = view.selection {
+            highlight_selection(&mut lines, selection);
+        }
+        trace!(elapsed_us = rebuild_start.elapsed().as_micros(), "build history lines");
+        let total = lines.len();
+        view.history_cache = HistoryCache {
+            revision,
+            width: text_width,
+            lines,
+            total,
+        };
     }
-    let total_lines = lines.len();
+
+    let total_lines = view.history_cache.total;
     let visible = history_area.height as usize;
     let max_scroll = total_lines.saturating_sub(visible);
     let offset = match view.scroll {
@@ -96,17 +120,18 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
     if matches!(view.scroll, ScrollState::Fixed(_)) && offset >= max_scroll {
         view.scroll = ScrollState::Follow;
     }
-    let scroll = u16::try_from(offset).unwrap_or(u16::MAX);
+    // 行已按 offset 切片，scroll 必须归零以免双重偏移；wrap 为 no-op（行已按宽度预折）。
+    let end = (offset + visible).min(total_lines);
+    let window = view.history_cache.lines[offset..end].to_vec();
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(window)
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
+            .scroll((0, 0)),
         history_area,
     );
     if resume_area.is_none() && max_scroll > 0 {
         draw_scrollbar(frame, history_area, visible, total_lines, offset);
     }
-    let notice = view.notice_text().map(str::to_owned);
     // 运行中指示器嵌在 editor 顶边框，状态行只保留瞬时提示，避免轮次重复。
     let status_text = if view.running {
         notice.unwrap_or_default()
@@ -158,5 +183,6 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
     if let Some(area) = resume_area {
         draw_resume_list(frame, view, area);
     }
+    trace!(elapsed_us = frame_start.elapsed().as_micros(), cache_hit, "draw frame");
 }
 

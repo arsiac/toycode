@@ -1057,3 +1057,113 @@ fn draw_idle_keeps_status_and_border_clean() {
     );
 }
 
+fn reversed_text(lines: &[Line<'static>]) -> String {
+    lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+        .map(|span| span.content.to_string())
+        .collect()
+}
+
+#[test]
+fn history_cache_reuses_lines_on_cursor_and_scroll() {
+    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui_textarea::CursorMove;
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    for i in 0..40 {
+        view.entries.push(Entry::Assistant(format!("line {i}")));
+    }
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    let revision = view.history_revision;
+    let cached = view.history_cache.lines.as_ptr();
+
+    view.set_input("abcd");
+    view.textarea.move_cursor(CursorMove::Head);
+    view.scroll_history(3);
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+
+    assert_eq!(view.history_revision, revision, "cursor/scroll must not rebuild");
+    assert_eq!(view.history_cache.lines.as_ptr(), cached, "cached lines must be reused");
+    assert!(view.scroll_offset > 0, "scroll offset should have changed");
+}
+
+#[test]
+fn selection_change_rebuilds_cached_highlight() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Assistant("abcdef".to_owned()));
+
+    view.set_selection(Some(Selection {
+        anchor: SelectionPoint { line: 0, column: 4 },
+        focus: SelectionPoint { line: 0, column: 6 },
+    }));
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    assert_eq!(reversed_text(&view.history_cache.lines), "cd");
+    let revision = view.history_revision;
+
+    view.set_selection(Some(Selection {
+        anchor: SelectionPoint { line: 0, column: 6 },
+        focus: SelectionPoint { line: 0, column: 8 },
+    }));
+    assert!(view.history_revision > revision);
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    assert_eq!(reversed_text(&view.history_cache.lines), "ef");
+}
+
+#[test]
+fn draw_uses_visible_window_without_double_scroll() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    for i in 0..30 {
+        view.entries.push(Entry::Assistant(format!("line {i}")));
+    }
+    view.scroll = ScrollState::Fixed(10);
+    terminal.draw(|frame| draw(frame, &mut view)).unwrap();
+    assert_eq!(view.scroll_offset, 10);
+
+    let buffer = terminal.backend().buffer();
+    let top: String = (0..buffer.area.width)
+        .map(|x| buffer[(x, 0)].symbol().to_owned())
+        .collect();
+    assert!(top.contains("line 5"), "top row should be the line at offset 10: {top}");
+    assert!(!top.contains("line 0"), "offset must not be applied twice: {top}");
+}
+
+#[test]
+#[ignore = "manual performance baseline; run with --ignored --nocapture"]
+fn benchmark_cache_hit_vs_forced_rebuild() {
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::Instant;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    for i in 0..500 {
+        view.entries.push(Entry::Assistant(format!("line {i} with some wide text")));
+    }
+
+    let mut measure = |view: &mut ViewState, force: bool| {
+        let start = Instant::now();
+        for _ in 0..200 {
+            if force {
+                view.invalidate_history();
+            }
+            terminal.draw(|frame| draw(frame, view)).unwrap();
+        }
+        start.elapsed()
+    };
+    let forced = measure(&mut view, true);
+    let cached = measure(&mut view, false);
+    println!("forced rebuild: {forced:?}, cache hit: {cached:?}");
+}
+

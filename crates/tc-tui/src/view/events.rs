@@ -5,6 +5,17 @@ use super::*;
 impl ViewState {
     /// 消费一个事件并更新状态。
     pub fn apply_event(&mut self, event: AgentEvent) {
+        // 这些事件会改写历史行（含 pending 流式文本），顶部一次性失效。
+        if matches!(
+            &event,
+            AgentEvent::MessageUpdate { .. }
+                | AgentEvent::MessageEnd { .. }
+                | AgentEvent::ToolExecutionStart { .. }
+                | AgentEvent::ToolExecutionUpdate { .. }
+                | AgentEvent::ToolExecutionEnd { .. }
+        ) {
+            self.invalidate_history();
+        }
         match event {
             AgentEvent::AgentStart => {
                 self.status = "working".to_owned();
