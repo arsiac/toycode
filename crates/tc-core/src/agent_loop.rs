@@ -62,6 +62,7 @@ struct BlockState {
     kind: Option<BlockKind>,
     text: String,
     thinking: String,
+    signature: Option<String>,
     id: String,
     name: String,
     arguments: String,
@@ -74,8 +75,9 @@ impl BlockState {
                 kind: Some(BlockKind::Text),
                 ..Self::default()
             },
-            ContentBlock::Thinking { .. } => Self {
+            ContentBlock::Thinking { signature, .. } => Self {
                 kind: Some(BlockKind::Thinking),
+                signature: signature.clone(),
                 ..Self::default()
             },
             ContentBlock::ToolCall { .. } => Self {
@@ -90,7 +92,7 @@ impl BlockState {
         match self.kind {
             Some(BlockKind::Thinking) => ContentBlock::Thinking {
                 thinking: self.thinking,
-                signature: None,
+                signature: self.signature,
             },
             Some(BlockKind::ToolCall) => {
                 let arguments = match serde_json::from_str(&self.arguments) {
@@ -460,6 +462,9 @@ pub async fn run_agent_with_extensions(
                                         thinking: true,
                                     },
                                 );
+                            }
+                            ContentDelta::ThinkingSignature { signature } => {
+                                state.signature = Some(signature);
                             }
                             ContentDelta::ToolCallId { id, .. } => state.id = id,
                             ContentDelta::ToolCallName { name, .. } => state.name = name,

@@ -434,6 +434,15 @@ fn choose_start_model<'a>(
     }
 }
 
+/// 校验服务商类型白名单。
+fn validate_provider_kind(kind: &str) -> std::result::Result<(), String> {
+    if matches!(kind, "openai-completions" | "openai-responses") {
+        Ok(())
+    } else {
+        Err(format!("unsupported provider kind: {kind}"))
+    }
+}
+
 /// 启动入口：解析参数并选择输出模式。
 pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), Box<dyn Error>> {
     if config.providers.is_empty() {
@@ -517,13 +526,14 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
             }
         }
     };
-    if choice.kind != "openai" {
+    if let Err(message) = validate_provider_kind(&choice.kind) {
         warn!(kind = %choice.kind, "unsupported provider kind");
-        return Err(format!("unsupported provider kind: {}", choice.kind).into());
+        return Err(message.into());
     }
     info!(
         provider = %choice.provider,
         name = %choice.provider_name,
+        kind = %choice.kind,
         model = %choice.model.id,
         context_window = choice.model.context_window,
         reasoning = choice.model.reasoning,
@@ -579,6 +589,16 @@ mod tests {
 
     use super::*;
     use crate::session::{LineageRecord, save_lineage};
+
+    #[test]
+    fn provider_kind_whitelist_rejects_legacy_openai() {
+        assert!(validate_provider_kind("openai-completions").is_ok());
+        assert!(validate_provider_kind("openai-responses").is_ok());
+        assert_eq!(
+            validate_provider_kind("openai").unwrap_err(),
+            "unsupported provider kind: openai"
+        );
+    }
 
     #[test]
     fn has_candidates_detects_provider() {
@@ -709,7 +729,7 @@ mod tests {
         tc_config::ModelChoice {
             provider: provider.to_owned(),
             provider_name: provider.to_owned(),
-            kind: "openai".to_owned(),
+            kind: "openai-completions".to_owned(),
             base_url: "http://localhost".to_owned(),
             timeout: 30,
             api_key: Some("key".to_owned()),

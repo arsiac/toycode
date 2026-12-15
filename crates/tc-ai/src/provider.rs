@@ -98,6 +98,12 @@ pub enum ContentDelta {
         /// 本次新增推理文本。
         thinking: String,
     },
+    /// 推理签名增量：存 Responses 的 `reasoning.encrypted_content`，
+    /// 供下轮回放生成 reasoning item。属元数据，TUI 不展示。
+    ThinkingSignature {
+        /// 推理签名（加密内容）。
+        signature: String,
+    },
     /// 工具调用 id 增量。
     ToolCallId {
         /// 工具调用序号。

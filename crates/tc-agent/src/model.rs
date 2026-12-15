@@ -1,6 +1,6 @@
 //! 模型目录快照、候选选择与运行时切换。
 
-use tc_ai::{DiscoveredModel, Model, OpenAiProvider};
+use tc_ai::{DiscoveredModel, Model, OpenAiProtocol, OpenAiProvider};
 use tc_config::{self, Config, DefaultConfig, Env, ModelOverride, ProviderEntry};
 use tc_core::AgentEvent;
 use crate::tune::apply_all_overrides;
@@ -192,16 +192,25 @@ pub(crate) fn select_choice<'a>(
 pub(crate) fn runtime_from_choice(
     choice: &tc_config::ModelChoice,
 ) -> Result<(OpenAiProvider, Model), tc_config::ModelChoiceError> {
-    if choice.kind != "openai" {
-        return Err(tc_config::ModelChoiceError::UnsupportedKind(
-            choice.kind.clone(),
-        ));
-    }
+    let protocol = match choice.kind.as_str() {
+        "openai-completions" => OpenAiProtocol::Completions,
+        "openai-responses" => OpenAiProtocol::Responses,
+        _ => {
+            return Err(tc_config::ModelChoiceError::UnsupportedKind(
+                choice.kind.clone(),
+            ));
+        }
+    };
     let api_key = choice
         .api_key
         .clone()
         .ok_or_else(|| tc_config::ModelChoiceError::ApiKeyMissing(choice.provider.clone()))?;
-    let provider = OpenAiProvider::with_timeout(choice.base_url.clone(), api_key, choice.timeout);
+    let provider = OpenAiProvider::with_timeout_and_protocol(
+        choice.base_url.clone(),
+        api_key,
+        choice.timeout,
+        protocol,
+    );
     let mut model = Model::with_options(
         choice.model.id.clone(),
         choice.provider.clone(),
@@ -428,7 +437,7 @@ mod tests {
             ProviderEntry {
                 id: "p".to_owned(),
                 name: "P".to_owned(),
-                kind: "openai".to_owned(),
+                kind: "openai-completions".to_owned(),
                 base_url,
                 default_model: None,
                 models: Vec::new(),
@@ -492,7 +501,7 @@ mod tests {
         tc_config::ModelChoice {
             provider: provider.to_owned(),
             provider_name: provider.to_uppercase(),
-            kind: "openai".to_owned(),
+            kind: "openai-completions".to_owned(),
             base_url: "http://localhost/v1".to_owned(),
             timeout: 30,
             api_key: api_key.map(str::to_owned),
@@ -540,11 +549,24 @@ mod tests {
     #[test]
     fn runtime_from_choice_builds_model_and_validates() {
         let choice = test_choice("local", "a", Some("key"));
-        let (_provider, model) = runtime_from_choice(&choice).unwrap();
+        let (provider, model) = runtime_from_choice(&choice).unwrap();
+        assert_eq!(tc_ai::Provider::id(&provider), "openai-completions");
         assert_eq!(model.id, "a");
         assert_eq!(model.provider, "local");
         assert_eq!(model.context_window, 8192);
         assert_eq!(model.max_output_tokens, 16384);
+
+        let mut responses = test_choice("local", "a", Some("key"));
+        responses.kind = "openai-responses".to_owned();
+        let (provider, _) = runtime_from_choice(&responses).unwrap();
+        assert_eq!(tc_ai::Provider::id(&provider), "openai-responses");
+
+        let mut legacy = test_choice("local", "a", Some("key"));
+        legacy.kind = "openai".to_owned();
+        assert!(matches!(
+            runtime_from_choice(&legacy),
+            Err(tc_config::ModelChoiceError::UnsupportedKind(_))
+        ));
 
         let no_key = test_choice("local", "a", None);
         assert!(matches!(
@@ -564,7 +586,7 @@ mod tests {
         let entry = ProviderEntry {
             id: "p".to_owned(),
             name: "P".to_owned(),
-            kind: "openai".to_owned(),
+            kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             default_model: None,
             models: Vec::new(),

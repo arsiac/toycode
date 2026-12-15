@@ -35,7 +35,7 @@ thinking = true
 # Add a provider to get started:
 # [provider.myapi]
 # name = "My API"
-# kind = "openai"
+# kind = "openai-completions" # or "openai-responses"
 # base_url = "https://api.example.com/v1"
 # api_key_env = "MY_API_KEY"
 # env_file = ".env"
@@ -653,6 +653,7 @@ id = "qwen2.5"
 
 [provider.openai]
 name = "OpenAI"
+# kind = "openai-completions"
 base_url = "https://api.openai.com/v1"
 default_model = "gpt-4o-mini"
 api_key_env = "OPENAI_KEY"
@@ -674,7 +675,7 @@ mod api_key_tests {
         ProviderEntry {
             id: "p".to_owned(),
             name: "P".to_owned(),
-            kind: "openai".to_owned(),
+            kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             default_model: None,
             models: Vec::new(),

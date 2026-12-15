@@ -159,7 +159,9 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
             ProviderEntry {
                 name: entry.name.unwrap_or_else(|| id.clone()),
                 id,
-                kind: entry.kind.unwrap_or_else(|| "openai".to_owned()),
+                kind: entry
+                    .kind
+                    .unwrap_or_else(|| "openai-completions".to_owned()),
                 base_url: entry.base_url,
                 default_model: entry.default_model,
                 models,
@@ -747,8 +749,23 @@ reasoning_effort = "low"
         assert_eq!(config.providers.len(), 2);
         assert_eq!(config.defaults.provider.as_deref(), Some("local"));
         assert_eq!(config.providers["local"].name, "Local Service");
-        assert_eq!(config.providers["openai"].kind, "openai");
+        assert_eq!(config.providers["openai"].kind, "openai-completions");
         assert_eq!(config.providers["local"].env_file, Some(dir.join(".env")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_kind_is_preserved_without_migration() {
+        let root = temp_dir("provider-kind");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let text = "[provider.legacy]\nname = 'legacy'\nkind = 'openai'\nbase_url = 'http://x'\napi_key_env = 'K'\n\n[[provider.legacy.models]]\nid = 'm'\n\n[provider.resp]\nname = 'resp'\nkind = 'openai-responses'\nbase_url = 'http://y'\napi_key_env = 'K'\n\n[[provider.resp.models]]\nid = 'm'\n\n[provider.default]\nname = 'default'\nbase_url = 'http://z'\napi_key_env = 'K'\n\n[[provider.default.models]]\nid = 'm'\n";
+        fs::write(dir.join(CONFIG_FILE), text).unwrap();
+
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        assert_eq!(config.providers["legacy"].kind, "openai");
+        assert_eq!(config.providers["resp"].kind, "openai-responses");
+        assert_eq!(config.providers["default"].kind, "openai-completions");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -10,7 +10,7 @@ pub use error::{Error, Result};
 pub use message::{
     AssistantMessage, ContentBlock, LlmMessage, Role, StopReason, TokenPrices, ToolSpec, Usage,
 };
-pub use openai::OpenAiProvider;
+pub use openai::{OpenAiProvider, OpenAiProtocol};
 pub use provider::{
     ContentDelta, DiscoveredModel, EventStream, Model, Provider, RequestOptions, StreamEvent,
 };

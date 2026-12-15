@@ -16,11 +16,22 @@ use crate::{
 };
 
 mod request;
+mod responses;
 mod sse;
 
 pub use sse::parse_sse;
 
 use request::{TokenField, build_request};
+use responses::{build_responses_request, parse_responses_sse};
+
+/// OpenAI 兼容协议族。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiProtocol {
+    /// chat/completions 端点。
+    Completions,
+    /// responses 端点。
+    Responses,
+}
 
 /// 默认请求超时秒数。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -66,8 +77,8 @@ fn should_fallback_to_max_tokens(status: u16, body: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-/// 发送一次 chat/completions 请求并做状态码检查。
-async fn send_chat(
+/// 发送一次请求并做状态码检查。
+async fn send_request(
     client: &reqwest::Client,
     url: &str,
     api_key: &str,
@@ -110,6 +121,7 @@ pub struct OpenAiProvider {
     api_key: String,
     client: reqwest::Client,
     timeout_secs: u64,
+    protocol: OpenAiProtocol,
 }
 
 impl OpenAiProvider {
@@ -148,7 +160,20 @@ impl OpenAiProvider {
             api_key: api_key.into(),
             client,
             timeout_secs,
+            protocol: OpenAiProtocol::Completions,
         }
+    }
+
+    /// 按协议构造 Provider，内部创建默认 HTTP 客户端。
+    pub fn with_timeout_and_protocol(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        timeout_secs: u64,
+        protocol: OpenAiProtocol,
+    ) -> Self {
+        let mut provider = Self::with_timeout(base_url, api_key, timeout_secs);
+        provider.protocol = protocol;
+        provider
     }
 
     /// 从 `/v1/models` 发现模型，并解析各家扩展的上下文与推理元数据。
@@ -256,7 +281,10 @@ fn parse_discovered_model(item: &Value) -> Option<DiscoveredModel> {
 
 impl Provider for OpenAiProvider {
     fn id(&self) -> &str {
-        "openai"
+        match self.protocol {
+            OpenAiProtocol::Completions => "openai-completions",
+            OpenAiProtocol::Responses => "openai-responses",
+        }
     }
 
     fn stream<'a>(
@@ -267,21 +295,34 @@ impl Provider for OpenAiProvider {
         options: &'a RequestOptions,
         cancel: CancellationToken,
     ) -> EventStream<'a> {
-        let url = format!("{}/chat/completions", self.base_url);
+        let url = match self.protocol {
+            OpenAiProtocol::Completions => format!("{}/chat/completions", self.base_url),
+            OpenAiProtocol::Responses => format!("{}/responses", self.base_url),
+        };
         let model_label = format!("{}/{}", model.provider, model.id);
         let api_key = self.api_key.clone();
         let client = self.client.clone();
         let timeout = Duration::from_secs(self.timeout_secs);
-        let body = build_request(model, messages, tools, options, TokenField::Completion);
-        let fallback_body = build_request(model, messages, tools, options, TokenField::Legacy);
+        let protocol = self.protocol;
         let request_model = model_label.clone();
         let request_url = url.clone();
+
+        // 两种协议请求体不同；仅 completions 需要 max_tokens 回退体。
+        let (body, fallback_body) = match protocol {
+            OpenAiProtocol::Completions => (
+                build_request(model, messages, tools, options, TokenField::Completion),
+                Some(build_request(model, messages, tools, options, TokenField::Legacy)),
+            ),
+            OpenAiProtocol::Responses => {
+                (build_responses_request(model, messages, tools, options), None)
+            }
+        };
 
         // 在 async move 块里完成请求和状态码检查：stream() 本身不是 async，
         // 把请求 future 移入流内再 await，可避免 response 被 text() 消费后
         // 又调用 bytes_stream() 的借用冲突，同时不缓冲整个响应体。
         let request = async move {
-            match send_chat(
+            match send_request(
                 &client,
                 &request_url,
                 &api_key,
@@ -293,22 +334,31 @@ impl Provider for OpenAiProvider {
             {
                 Ok(response) => Ok(response),
                 Err(Error::Api { status, body: error_body })
-                    if should_fallback_to_max_tokens(status, &error_body) =>
+                    if protocol == OpenAiProtocol::Completions
+                        && should_fallback_to_max_tokens(status, &error_body) =>
                 {
                     debug!(
                         model = %request_model,
                         status = status,
                         "max_completion_tokens unsupported, retrying with max_tokens"
                     );
-                    send_chat(
-                        &client,
-                        &request_url,
-                        &api_key,
-                        timeout,
-                        &fallback_body,
-                        &request_model,
-                    )
-                    .await
+                    match &fallback_body {
+                        Some(fallback) => {
+                            send_request(
+                                &client,
+                                &request_url,
+                                &api_key,
+                                timeout,
+                                fallback,
+                                &request_model,
+                            )
+                            .await
+                        }
+                        None => Err(Error::Api {
+                            status,
+                            body: error_body,
+                        }),
+                    }
                 }
                 Err(error) => {
                     if let Error::Api { status, body: text } = &error {
@@ -326,7 +376,14 @@ impl Provider for OpenAiProvider {
 
         Box::pin(try_stream! {
             let response = request.await?;
-            let mut events = Box::pin(parse_sse(response.bytes_stream(), cancel, model_label));
+            let mut events: EventStream<'_> = match protocol {
+                OpenAiProtocol::Completions => {
+                    Box::pin(parse_sse(response.bytes_stream(), cancel, model_label))
+                }
+                OpenAiProtocol::Responses => {
+                    Box::pin(parse_responses_sse(response.bytes_stream(), cancel, model_label))
+                }
+            };
             while let Some(event) = events.next().await {
                 yield event?;
             }
@@ -491,5 +548,83 @@ data: [DONE]
             )),
             "events: {events:?}"
         );
+    }
+
+    #[test]
+    fn provider_id_reflects_protocol() {
+        let completions = OpenAiProvider::new("http://x", "key");
+        let responses = OpenAiProvider::with_timeout_and_protocol(
+            "http://x",
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        assert_eq!(Provider::id(&completions), "openai-completions");
+        assert_eq!(Provider::id(&responses), "openai-responses");
+    }
+
+    #[tokio::test]
+    async fn stream_uses_responses_endpoint_and_parses_events() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request);
+            assert!(
+                text.starts_with("POST /v1/responses HTTP/1.1"),
+                "request: {text}"
+            );
+            assert!(text.contains("\"max_output_tokens\""), "request: {text}");
+            assert!(text.contains("\"store\":false"), "request: {text}");
+            let chunk = concat!(
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let provider = OpenAiProvider::with_timeout_and_protocol(
+            format!("http://{addr}/v1"),
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        let model = Model::new("gpt-5", "openai-responses");
+        let events: Vec<_> = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &RequestOptions::default(),
+                CancellationToken::new(),
+            )
+            .filter_map(|event| async move { event.ok() })
+            .collect()
+            .await;
+        server.await.unwrap();
+
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                crate::StreamEvent::ContentBlockDelta {
+                    delta: crate::ContentDelta::Text { text },
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hello");
+        assert!(events.iter().any(|event| matches!(event, crate::StreamEvent::Usage(_))));
+        assert_eq!(events.last(), Some(&crate::StreamEvent::MessageStop));
     }
 }

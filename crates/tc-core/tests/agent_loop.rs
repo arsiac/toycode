@@ -274,6 +274,151 @@ async fn runs_tool_then_finishes() {
 }
 
 #[tokio::test]
+async fn reasoning_signature_survives_into_next_request() {
+    let mut first = vec![
+        StreamEvent::MessageStart {
+            role: Role::Assistant,
+        },
+        StreamEvent::ContentBlockStart {
+            index: 1,
+            block: ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: None,
+            },
+        },
+        StreamEvent::ContentBlockDelta {
+            index: 1,
+            delta: ContentDelta::Thinking {
+                thinking: "think".into(),
+            },
+        },
+        StreamEvent::ContentBlockDelta {
+            index: 1,
+            delta: ContentDelta::ThinkingSignature {
+                signature: "enc".into(),
+            },
+        },
+        StreamEvent::ContentBlockStop { index: 1 },
+    ];
+    first.extend(tool_call(0, "c1", "echo", json!({})));
+    first.push(StreamEvent::MessageDelta {
+        usage: None,
+        stop_reason: Some(StopReason::ToolUse),
+    });
+    first.push(StreamEvent::MessageStop);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(FakeTool {
+        name: "echo",
+        mode: ExecutionMode::Parallel,
+        delay: Duration::ZERO,
+        calls: calls.clone(),
+    }));
+
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (_follow_tx, follow_rx) = mpsc::unbounded_channel();
+    let mut messages = vec![AgentMessage::user("go")];
+    let provider = FakeProvider::new(vec![first, text_turn("done")]);
+    let model = Model::new("fake", "fake");
+
+    run_agent(
+        &provider,
+        &model,
+        &mut messages,
+        Arc::new(registry),
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    while events_rx.try_recv().is_ok() {}
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[1].iter().any(|message| {
+            message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Thinking {
+                    signature: Some(signature),
+                    ..
+                } if signature == "enc"
+            ))
+        }),
+        "second turn messages: {:?}",
+        seen[1]
+    );
+    drop(_steering_tx);
+}
+
+#[tokio::test]
+async fn signature_from_block_start_survives_finish() {
+    let first = assistant_turn(
+        vec![
+            StreamEvent::ContentBlockStart {
+                index: 1,
+                block: ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: Some("from-start".into()),
+                },
+            },
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: ContentDelta::Thinking {
+                    thinking: "think".into(),
+                },
+            },
+            StreamEvent::ContentBlockStop { index: 1 },
+        ],
+        StopReason::ToolUse,
+    );
+    // 无工具调用时通过 follow_up 触发下一轮，断言聚合后的 assistant 消息保留签名。
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+    let (follow_tx, follow_rx) = mpsc::unbounded_channel();
+    follow_tx.send("next".into()).unwrap();
+    let mut messages = vec![AgentMessage::user("go")];
+    let provider = FakeProvider::new(vec![first, text_turn("done")]);
+    let model = Model::new("fake", "fake");
+
+    run_agent(
+        &provider,
+        &model,
+        &mut messages,
+        Arc::new(ToolRegistry::new()),
+        steering_rx,
+        follow_rx,
+        CancellationToken::new(),
+        events_tx,
+        AgentOptions::default(),
+    )
+    .await
+    .unwrap();
+    while events_rx.try_recv().is_ok() {}
+
+    let seen = provider.seen.lock().unwrap();
+    assert!(
+        seen[1].iter().any(|message| {
+            message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Thinking {
+                    signature: Some(signature),
+                    ..
+                } if signature == "from-start"
+            ))
+        }),
+        "second turn messages: {:?}",
+        seen[1]
+    );
+    drop(_steering_tx);
+}
+
+#[tokio::test]
 async fn parallel_results_keep_original_order() {
     let mut blocks = tool_call(0, "a", "slow", json!({}));
     blocks.extend(tool_call(1, "b", "fast", json!({})));
