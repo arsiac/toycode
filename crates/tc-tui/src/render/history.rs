@@ -2,17 +2,15 @@
 
 use super::*;
 
-/// 历史行渲染缓存：版本号与宽度匹配时复用，避免每帧重建整段历史。
+/// 历史条目行缓存：只缓存 entries 段（不含流式 pending/queued），版本号与宽度匹配时复用。
 #[derive(Default)]
 pub(crate) struct HistoryCache {
-    /// 对应的历史行内容版本号。
+    /// 对应的历史条目内容版本号。
     pub(crate) revision: u64,
     /// 构建时的历史区宽度。
     pub(crate) width: usize,
-    /// 已完成折行与选择高亮的历史行。
+    /// 已完成折行与选择高亮的条目行（不含 pending/queued）。
     pub(crate) lines: Vec<Line<'static>>,
-    /// 历史行总数，用于滚动计算。
-    pub(crate) total: usize,
 }
 
 /// 在 transcript 最右一列绘制滚动条。
@@ -46,7 +44,7 @@ pub(super) fn draw_scrollbar(frame: &mut Frame, area: Rect, visible: usize, tota
     );
 }
 
-pub(super) fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
+pub(super) fn build_entry_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let entries = view.preview_entries.as_deref().unwrap_or(&view.entries);
     for entry in entries {
@@ -63,9 +61,7 @@ pub(super) fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> 
                 block.push(fill_line("", style, width));
             }
             Entry::Assistant(text) => {
-                for part in text.lines() {
-                    push_plain(&mut block, &format!("  {part}"), Style::default(), width);
-                }
+                block.extend(render_markdown(text, Style::default(), width));
             }
             Entry::Info(text) => {
                 for part in text.lines() {
@@ -104,9 +100,7 @@ pub(super) fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> 
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC);
                 if *expanded {
-                    for part in text.lines() {
-                        push_plain(&mut block, &format!("  {part}"), style, width);
-                    }
+                    block.extend(render_markdown(text, style, width));
                 } else {
                     block.push(Line::from(Span::styled("  Thinking...", style)));
                 }
@@ -190,20 +184,21 @@ pub(super) fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> 
         }
         lines.extend(block);
     }
-    if !view.pending.is_empty() {
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
-        }
-        push_plain(
-            &mut lines,
-            &format!("  {}", view.pending),
-            Style::default().fg(Color::Cyan),
-            width,
-        );
+    lines
+}
+
+/// 把流式正文渲染为带缩进的增量行。
+pub(super) fn pending_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
+    if view.pending.is_empty() {
+        return Vec::new();
     }
-    if !view.queued.is_empty() && !lines.is_empty() {
-        lines.push(Line::from(""));
-    }
+    // 与正式助手条目同基调，避免流式结束后出现颜色突变；进行中状态由绘制期光标提示。
+    render_markdown(&view.pending, Style::default(), width)
+}
+
+/// 把排队消息渲染为纯文本行（非 Markdown）。
+pub(super) fn render_queued(view: &ViewState, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     for (index, text) in view.queued.iter().enumerate() {
         push_plain(
             &mut lines,
@@ -213,6 +208,107 @@ pub(super) fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> 
         );
     }
     lines
+}
+
+/// 历史行分段：entries 缓存段 + pending/queued 增量段，统一计算空行与偏移。
+pub(super) struct HistorySegments<'a> {
+    /// 已缓存的条目行。
+    entries: &'a [Line<'static>],
+    /// 流式正文增量行。
+    pending: Vec<Line<'static>>,
+    /// 排队消息增量行。
+    queued: Vec<Line<'static>>,
+    /// pending 段前是否插入空行。
+    gap_pending: bool,
+    /// queued 段前是否插入空行。
+    gap_queued: bool,
+}
+
+impl<'a> HistorySegments<'a> {
+    /// 含空行的总行数。
+    pub(super) fn total(&self) -> usize {
+        self.entries.len()
+            + usize::from(self.gap_pending)
+            + self.pending.len()
+            + usize::from(self.gap_queued)
+            + self.queued.len()
+    }
+
+    /// 取可见窗口，只克隆 O(一屏) 行。
+    pub(super) fn visible_window(&self, offset: usize, visible: usize) -> Vec<Line<'static>> {
+        let end = offset.saturating_add(visible).min(self.total());
+        let mut result = Vec::new();
+        if offset >= end {
+            return result;
+        }
+        let mut cursor = 0usize;
+        for (lines, gap) in [
+            (self.entries, false),
+            (self.pending.as_slice(), self.gap_pending),
+            (self.queued.as_slice(), self.gap_queued),
+        ] {
+            if gap {
+                if cursor >= offset && cursor < end {
+                    result.push(Line::from(""));
+                }
+                cursor += 1;
+            }
+            let from = offset.max(cursor);
+            let to = end.min(cursor + lines.len());
+            if from < to {
+                result.extend(lines[from - cursor..to - cursor].iter().cloned());
+            }
+            cursor += lines.len();
+            if cursor >= end {
+                break;
+            }
+        }
+        result
+    }
+
+    /// 拼成完整行（供选择与测试使用，会克隆条目段）。
+    pub(super) fn full_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = self.entries.to_vec();
+        if self.gap_pending {
+            lines.push(Line::from(""));
+        }
+        lines.extend(self.pending.iter().cloned());
+        if self.gap_queued {
+            lines.push(Line::from(""));
+        }
+        lines.extend(self.queued.iter().cloned());
+        lines
+    }
+
+    /// pending 段的全局行区间，用于判断光标显示位置。
+    pub(super) fn pending_range(&self) -> (usize, usize) {
+        let start = self.entries.len() + usize::from(self.gap_pending);
+        (start, start + self.pending.len())
+    }
+}
+
+/// 组装三段历史行，块前空行由共用规则计算。
+pub(super) fn history_segments<'a>(
+    view: &ViewState,
+    entries: &'a [Line<'static>],
+    width: usize,
+) -> HistorySegments<'a> {
+    let pending = pending_lines(view, width);
+    let queued = render_queued(view, width);
+    let gap_pending = !entries.is_empty() && !pending.is_empty();
+    let gap_queued = (!entries.is_empty() || !pending.is_empty()) && !queued.is_empty();
+    HistorySegments {
+        entries,
+        pending,
+        queued,
+        gap_pending,
+        gap_queued,
+    }
+}
+
+/// 构建完整历史行（供选择、双击取词与测试直接调用）。
+pub(super) fn build_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
+    history_segments(view, &build_entry_lines(view, width), width).full_lines()
 }
 
 /// 生成铺满指定宽度的文本行，底色覆盖整行。

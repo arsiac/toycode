@@ -18,6 +18,7 @@ use crate::view::{
 mod dialogs;
 mod footer;
 mod history;
+mod markdown;
 mod selection;
 mod status;
 mod text;
@@ -29,6 +30,7 @@ mod tests;
 use dialogs::*;
 use footer::*;
 use history::*;
+use markdown::*;
 
 pub(crate) use history::HistoryCache;
 use status::*;
@@ -82,7 +84,7 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
 
     let notice = view.notice_text().map(str::to_owned);
     let text_width = history_area.width as usize;
-    // 内容版本或宽度变化、或存在会变化的 Elapsed 时重建；滚动与光标移动命中缓存。
+    // 仅 entries 段缓存；流式 pending/queued 每帧增量渲染，滚动与光标移动命中缓存。
     let mut cache_hit = true;
     if view.history_cache.revision != view.history_revision
         || view.history_cache.width != text_width
@@ -92,21 +94,20 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         // 抽屉打开时 preview_entries 替代 transcript，但始终用同一套历史渲染，保留背景与颜色。
         let rebuild_start = Instant::now();
         let revision = view.history_revision;
-        let mut lines = build_lines(view, text_width);
+        let mut lines = build_entry_lines(view, text_width);
         if let Some(selection) = view.selection {
             highlight_selection(&mut lines, selection);
         }
-        trace!(elapsed_us = rebuild_start.elapsed().as_micros(), "build history lines");
-        let total = lines.len();
+        trace!(elapsed_us = rebuild_start.elapsed().as_micros(), "build entry lines");
         view.history_cache = HistoryCache {
             revision,
             width: text_width,
             lines,
-            total,
         };
     }
 
-    let total_lines = view.history_cache.total;
+    let segments = history_segments(view, &view.history_cache.lines, text_width);
+    let total_lines = segments.total();
     let visible = history_area.height as usize;
     let max_scroll = total_lines.saturating_sub(visible);
     let offset = match view.scroll {
@@ -121,8 +122,28 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         view.scroll = ScrollState::Follow;
     }
     // 行已按 offset 切片，scroll 必须归零以免双重偏移；wrap 为 no-op（行已按宽度预折）。
-    let end = (offset + visible).min(total_lines);
-    let window = view.history_cache.lines[offset..end].to_vec();
+    // 有 selection 时走完整行以覆盖 pending 段反显，其余帧只克隆可见窗口。
+    let mut window = if view.selection.is_some() {
+        let mut full = segments.full_lines();
+        if let Some(selection) = view.selection {
+            highlight_selection(&mut full, selection);
+        }
+        let end = (offset + visible).min(full.len());
+        full[offset..end].to_vec()
+    } else {
+        segments.visible_window(offset, visible)
+    };
+    // 流式光标为绘制期 overlay，不进入行内容，避免污染复制与两路径相等测试。
+    let (_, pending_end) = segments.pending_range();
+    let last_index = offset + window.len().saturating_sub(1);
+    if !view.pending.is_empty()
+        && view.queued.is_empty()
+        && last_index == pending_end.saturating_sub(1)
+        && let Some(last) = window.last_mut()
+    {
+        last.spans
+            .push(Span::styled("▍", Style::default().fg(Color::Cyan)));
+    }
     frame.render_widget(
         Paragraph::new(window)
             .wrap(Wrap { trim: false })
@@ -184,5 +205,13 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         draw_resume_list(frame, view, area);
     }
     trace!(elapsed_us = frame_start.elapsed().as_micros(), cache_hit, "draw frame");
+}
+
+/// 取最后一条助手消息的渲染后文本，供无选择时复制（所见即所得，与 selection_text 同口径）。
+pub(crate) fn rendered_last_assistant_text(view: &ViewState, width: usize) -> Option<String> {
+    let raw = view.last_assistant_text()?;
+    let rendered = render_markdown(raw, Style::default(), width);
+    let lines = rendered.iter().map(|line| line_text(line)).collect();
+    Some(normalize_copied_text(lines))
 }
 

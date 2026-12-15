@@ -5,15 +5,16 @@ use super::*;
 impl ViewState {
     /// 消费一个事件并更新状态。
     pub fn apply_event(&mut self, event: AgentEvent) {
-        // 这些事件会改写历史行（含 pending 流式文本），顶部一次性失效。
-        if matches!(
-            &event,
-            AgentEvent::MessageUpdate { .. }
-                | AgentEvent::MessageEnd { .. }
-                | AgentEvent::ToolExecutionStart { .. }
-                | AgentEvent::ToolExecutionUpdate { .. }
-                | AgentEvent::ToolExecutionEnd { .. }
-        ) {
+        // 正文增量写入脱离缓存的 pending，无需失效；思考增量写入缓存内的 Entry::Thinking，必须失效。
+        let invalidates = match &event {
+            AgentEvent::MessageUpdate { thinking, .. } => *thinking,
+            AgentEvent::MessageEnd { .. }
+            | AgentEvent::ToolExecutionStart { .. }
+            | AgentEvent::ToolExecutionUpdate { .. }
+            | AgentEvent::ToolExecutionEnd { .. } => true,
+            _ => false,
+        };
+        if invalidates {
             self.invalidate_history();
         }
         match event {

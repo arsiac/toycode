@@ -794,14 +794,20 @@ fn history_events_invalidate_but_status_events_do_not() {
         text: "stream".into(),
         thinking: false,
     });
-    assert!(view.history_revision > before, "pending text is part of history lines");
+    assert_eq!(view.history_revision, before, "pending text renders incrementally, not cached");
     let after_pending = view.history_revision;
+    view.apply_event(AgentEvent::MessageUpdate {
+        text: "reason".into(),
+        thinking: true,
+    });
+    assert!(view.history_revision > after_pending, "thinking writes cached Entry::Thinking");
+    let after_thinking = view.history_revision;
     view.apply_event(AgentEvent::ToolExecutionStart {
         id: "t1".into(),
         name: "read".into(),
         arguments: serde_json::Value::Null,
     });
-    assert!(view.history_revision > after_pending);
+    assert!(view.history_revision > after_thinking);
 }
 
 #[test]
@@ -812,7 +818,7 @@ fn push_and_selection_mutators_invalidate_history() {
     assert!(view.history_revision > revision);
     let revision = view.history_revision;
     view.set_queued(vec!["queued".into()]);
-    assert!(view.history_revision > revision);
+    assert_eq!(view.history_revision, revision, "queued renders incrementally, not cached");
     let revision = view.history_revision;
     view.set_selection(Some(Selection {
         anchor: SelectionPoint { line: 0, column: 1 },

@@ -252,7 +252,7 @@ fn assistant_text_has_left_indent() {
     view.entries.clear();
     view.entries.push(Entry::Assistant("hello".to_owned()));
     let lines = build_lines(&view, 40);
-    assert_eq!(lines[0].spans[0].content.as_ref(), "  hello");
+    assert_eq!(line_text(&lines[0]), "  hello");
 }
 
 #[test]
@@ -1166,5 +1166,206 @@ fn benchmark_cache_hit_vs_forced_rebuild() {
     let forced = measure(&mut view, true);
     let cached = measure(&mut view, false);
     println!("forced rebuild: {forced:?}, cache hit: {cached:?}");
+}
+
+#[test]
+fn build_lines_and_segment_join_are_line_identical() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::User("hi".to_owned()));
+    view.entries.push(Entry::Assistant("**bold** and `code`".to_owned()));
+    view.pending.push_str("- item\n> quote");
+    view.set_queued(vec!["q1".to_owned(), "q2".to_owned()]);
+
+    let full = build_lines(&view, 40);
+    let entries = build_entry_lines(&view, 40);
+    let segments = history_segments(&view, &entries, 40);
+    let joined = segments.full_lines();
+
+    assert_eq!(full.len(), joined.len(), "total line count must match");
+    for (index, (left, right)) in full.iter().zip(joined.iter()).enumerate() {
+        assert_eq!(
+            format!("{left:?}"),
+            format!("{right:?}"),
+            "line {index} differs"
+        );
+    }
+}
+
+#[test]
+fn visible_window_matches_full_lines_slice() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Assistant("one\ntwo".to_owned()));
+    view.pending.push_str("- three");
+    view.set_queued(vec!["q1".to_owned()]);
+    let entries = build_entry_lines(&view, 40);
+    let segments = history_segments(&view, &entries, 40);
+    let full = segments.full_lines();
+    for offset in 0..=full.len() {
+        let window = segments.visible_window(offset, 3);
+        let end = (offset + 3).min(full.len());
+        let expected = if offset < end {
+            full[offset..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            format!("{window:?}"),
+            format!("{expected:?}"),
+            "window at offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn empty_entries_pending_has_no_leading_gap() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.pending.push_str("hello");
+    let lines = build_lines(&view, 40);
+    assert_eq!(lines.len(), 1, "no gap before pending when entries empty");
+    assert_eq!(line_text(&lines[0]), "  hello");
+}
+
+#[test]
+fn thinking_stream_matches_final_render() {
+    use tc_core::AgentEvent;
+    let mut view = ViewState::new("/work", true);
+    view.apply_event(AgentEvent::MessageUpdate {
+        text: "**bo".into(),
+        thinking: true,
+    });
+    let partial = build_lines(&view, 40);
+    let partial_text: String = partial.iter().map(|line| line_text(line)).collect();
+    assert!(
+        partial_text.contains("**bo"),
+        "unclosed marker stays literal: {partial_text}"
+    );
+
+    view.apply_event(AgentEvent::MessageUpdate {
+        text: "ld**".into(),
+        thinking: true,
+    });
+    let final_lines = build_lines(&view, 40);
+
+    let mut expected = ViewState::new("/work", true);
+    expected.apply_event(AgentEvent::MessageUpdate {
+        text: "**bold**".into(),
+        thinking: true,
+    });
+    let expected_lines = build_lines(&expected, 40);
+    let final_debug: Vec<String> = final_lines.iter().map(|line| format!("{line:?}")).collect();
+    let expected_debug: Vec<String> = expected_lines
+        .iter()
+        .map(|line| format!("{line:?}"))
+        .collect();
+    assert_eq!(final_debug, expected_debug, "incremental thinking must match one-shot render");
+}
+
+#[test]
+fn selection_highlight_preserves_span_styles() {
+    let mut lines = render_markdown("**bold** plain `code`", Style::default(), 40);
+    assert_eq!(lines.len(), 1);
+    highlight_selection(
+        &mut lines,
+        Selection {
+            anchor: SelectionPoint {
+                line: 0,
+                column: 2,
+            },
+            focus: SelectionPoint {
+                line: 0,
+                column: 6,
+            },
+        },
+    );
+    let spans = &lines[0].spans;
+    let bold = spans.iter().find(|s| s.content == "bold").expect("bold span");
+    assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+    assert!(bold.style.add_modifier.contains(Modifier::REVERSED));
+    let plain = spans
+        .iter()
+        .find(|s| s.content.contains("plain"))
+        .expect("plain span");
+    assert!(!plain.style.add_modifier.contains(Modifier::REVERSED));
+    let code = spans.iter().find(|s| s.content == "code").expect("code span");
+    assert_eq!(code.style.fg, Some(Color::Rgb(255, 200, 120)));
+    assert!(!code.style.add_modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn copy_paths_yield_same_rendered_text() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Assistant("**bold** and `code`".to_owned()));
+    let width = 40;
+    let columns = line_text(&build_lines(&view, width)[0]).len() as u16;
+    view.set_selection(Some(Selection {
+        anchor: SelectionPoint {
+            line: 0,
+            column: 0,
+        },
+        focus: SelectionPoint {
+            line: 0,
+            column: columns,
+        },
+    }));
+    let selected = selection_text(&view).expect("selection text");
+    let fallback = rendered_last_assistant_text(&view, width).expect("fallback text");
+    assert_eq!(selected, fallback, "copy paths must agree on rendered text");
+}
+
+#[test]
+fn copy_paths_agree_for_multiline_markdown() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries
+        .push(Entry::Assistant("# Title\n\n- a  \n- b".to_owned()));
+    let width = 40;
+    let full = build_lines(&view, width);
+    let last_index = full.len() - 1;
+    let last_column = line_text(&full[last_index]).len() as u16;
+    view.set_selection(Some(Selection {
+        anchor: SelectionPoint {
+            line: 0,
+            column: 0,
+        },
+        focus: SelectionPoint {
+            line: last_index,
+            column: last_column,
+        },
+    }));
+    let selected = selection_text(&view).expect("selection text");
+    let fallback = rendered_last_assistant_text(&view, width).expect("fallback text");
+    assert_eq!(selected, fallback, "multiline copy paths must agree");
+}
+
+#[test]
+fn pending_uses_same_style_as_final_assistant() {
+    let mut streaming = ViewState::new("/work", true);
+    streaming.entries.clear();
+    streaming.pending.push_str("**bold** and `code`");
+    let streaming_lines = build_lines(&streaming, 40);
+
+    let mut final_view = ViewState::new("/work", true);
+    final_view.entries.clear();
+    final_view
+        .entries
+        .push(Entry::Assistant("**bold** and `code`".to_owned()));
+    let final_lines = build_lines(&final_view, 40);
+
+    assert_eq!(streaming_lines.len(), final_lines.len());
+    for (index, (streaming_line, final_line)) in streaming_lines
+        .iter()
+        .zip(final_lines.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            format!("{streaming_line:?}"),
+            format!("{final_line:?}"),
+            "style differs at line {index}"
+        );
+    }
 }
 

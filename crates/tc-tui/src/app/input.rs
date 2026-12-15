@@ -84,8 +84,9 @@ pub(super) fn handle_mouse(
 
 /// 复制选中文本，无选择时复制最后一条助手消息，并给出状态提示。
 pub(super) fn copy_selection_or_last(view: &mut ViewState) {
-    let text =
-        render::selection_text(view).or_else(|| view.last_assistant_text().map(str::to_owned));
+    let width = view.viewport.0 as usize;
+    let text = render::selection_text(view)
+        .or_else(|| render::rendered_last_assistant_text(view, width));
     let Some(text) = text else {
         return;
     };

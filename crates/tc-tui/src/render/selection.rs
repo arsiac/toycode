@@ -32,51 +32,75 @@ pub(crate) fn selection_text(view: &ViewState) -> Option<String> {
         } else {
             text.len()
         };
-        result.push(text[from..to].trim_end().to_owned());
+        result.push(text[from..to].to_owned());
     }
-    Some(result.join("\n").trim().to_owned())
+    Some(normalize_copied_text(result))
 }
 
-/// 在渲染行上给选择区加反显样式。
+/// 在渲染行上给选择区加反显样式，逐 span 保留各自样式。
 pub(crate) fn highlight_selection(lines: &mut [Line<'static>], selection: Selection) {
     let (start, end) = ordered_selection(selection);
     for line_index in start.line..=end.line {
         let Some(line) = lines.get_mut(line_index) else {
             break;
         };
-        let text = line_text(line);
         let from = if line_index == start.line {
-            column_to_char_index(&text, start.column)
+            start.column as usize
         } else {
             0
         };
         let to = if line_index == end.line {
-            column_to_char_index(&text, end.column)
+            end.column as usize
         } else {
-            text.len()
+            display_width(&line_text(line))
         };
         if from >= to {
             continue;
         }
-        let style = line
-            .spans
-            .first()
-            .map_or(Style::default(), |span| span.style);
-        let prefix = text[..from].to_owned();
-        let middle = text[from..to].to_owned();
-        let suffix = text[to..].to_owned();
-        let mut spans = Vec::new();
-        if !prefix.is_empty() {
-            spans.push(Span::styled(prefix, style));
+        let mut result = Vec::new();
+        let mut column = 0usize;
+        for span in std::mem::take(&mut line.spans) {
+            let width = display_width(span.content.as_ref());
+            let span_start = column;
+            let span_end = column + width;
+            let hit_start = from.max(span_start);
+            let hit_end = to.min(span_end);
+            if hit_start < hit_end {
+                result.extend(split_span_by_columns(&span, hit_start - span_start, hit_end - span_start));
+            } else {
+                result.push(span);
+            }
+            column = span_end;
         }
-        if !middle.is_empty() {
-            spans.push(Span::styled(middle, style.add_modifier(Modifier::REVERSED)));
-        }
-        if !suffix.is_empty() {
-            spans.push(Span::styled(suffix, style));
-        }
-        line.spans = spans;
+        line.spans = result;
     }
+}
+
+/// 按显示列把 span 切成 prefix/middle/suffix，middle 加反显且各段保留原样式。
+fn split_span_by_columns(span: &Span<'static>, from: usize, to: usize) -> Vec<Span<'static>> {
+    if from >= to {
+        return vec![span.clone()];
+    }
+    let text = span.content.as_ref();
+    let start = column_to_char_index(text, from as u16);
+    let end = column_to_char_index(text, to as u16);
+    let mut result = Vec::new();
+    let prefix = &text[..start];
+    let middle = &text[start..end];
+    let suffix = &text[end..];
+    if !prefix.is_empty() {
+        result.push(Span::styled(prefix.to_owned(), span.style));
+    }
+    if !middle.is_empty() {
+        result.push(Span::styled(
+            middle.to_owned(),
+            span.style.add_modifier(Modifier::REVERSED),
+        ));
+    }
+    if !suffix.is_empty() {
+        result.push(Span::styled(suffix.to_owned(), span.style));
+    }
+    result
 }
 
 /// 双击时按词边界选取：从点击列向两侧扩展到非字母数字边界。

@@ -42,3 +42,14 @@ pub(super) fn line_text(line: &Line<'_>) -> String {
         .collect()
 }
 
+/// 把逐行文本规整为复制文本：逐行去尾部空白，整体去首尾空白。
+pub(super) fn normalize_copied_text(lines: Vec<String>) -> String {
+    lines
+        .into_iter()
+        .map(|line| line.trim_end().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+

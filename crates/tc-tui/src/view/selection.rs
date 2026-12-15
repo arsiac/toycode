@@ -30,7 +30,7 @@ impl ViewState {
         self.set_selection(None);
     }
 
-    /// 取最后一条助手消息文本，用于无选择时的复制。
+    /// 取最后一条助手消息的原始文本，作为渲染后复制的输入来源。
     pub(crate) fn last_assistant_text(&self) -> Option<&str> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::Assistant(text) => Some(text.as_str()),

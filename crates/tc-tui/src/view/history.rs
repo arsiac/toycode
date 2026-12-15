@@ -5,9 +5,8 @@ use super::*;
 use tracing::debug;
 
 impl ViewState {
-    /// 更新运行中排队消息列表。
+    /// 更新运行中排队消息列表；queued 走增量渲染，不入历史缓存。
     pub fn set_queued(&mut self, queued: Vec<String>) {
-        self.invalidate_history();
         self.queued = queued;
     }
 
