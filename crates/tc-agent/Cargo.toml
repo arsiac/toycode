@@ -23,3 +23,4 @@ reqwest.workspace = true
 async-trait.workspace = true
 sha2 = "0.10"
 unicode-width.workspace = true
+unicode-normalization.workspace = true

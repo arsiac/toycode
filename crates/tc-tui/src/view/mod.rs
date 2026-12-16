@@ -101,6 +101,8 @@ pub enum Entry {
         duration_ms: Option<u64>,
         /// 是否展开。
         expanded: bool,
+        /// 渲染器附加信息（如 edit 的 diff）。
+        details: Value,
     },
 }
 

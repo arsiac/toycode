@@ -57,6 +57,7 @@ pub(super) fn entries_from_history(
                         started_at: None,
                         duration_ms: None,
                         expanded: false,
+                        details: Value::Null,
                     });
                 }
             }
@@ -89,6 +90,7 @@ pub(super) fn entries_from_history(
                         started_at: None,
                         duration_ms: None,
                         expanded: false,
+                        details: Value::Null,
                     });
                 }
             }

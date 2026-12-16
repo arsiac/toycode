@@ -138,14 +138,46 @@ impl ToolDefinition for WriteTool {
     }
 }
 
+/// 批量替换参数：edits 数组；顶层单替换形态由 prepare_arguments 归一为 edits。
 #[derive(Debug, Deserialize)]
 struct EditArgs {
+    #[serde(alias = "file_path")]
     path: String,
-    old_text: String,
-    new_text: String,
+    #[serde(default)]
+    edits: Vec<crate::edit_match::EditItem>,
 }
 
-/// 精确替换文本，要求 old_text 恰好出现一次。
+/// 归一化调用参数：edits 字符串/单对象、顶层单替换形态统一为 edits 数组。
+fn prepare_arguments(mut arguments: Value) -> Value {
+    if let Some(text) = arguments.get("edits").and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Vec<Value>>(text)
+    {
+        arguments["edits"] = Value::Array(parsed);
+    }
+    if let Some(edits) = arguments.get("edits")
+        && !edits.is_array()
+        && edits.is_object()
+    {
+        arguments["edits"] = Value::Array(vec![edits.clone()]);
+    }
+    let has_top_level = arguments.get("old_text").is_some() || arguments.get("new_text").is_some();
+    let edits_is_nonempty = arguments
+        .get("edits")
+        .and_then(Value::as_array)
+        .is_some_and(|edits| !edits.is_empty());
+    if has_top_level && !edits_is_nonempty {
+        let mut edits = arguments
+            .get("edits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        edits.push(arguments.clone());
+        arguments["edits"] = Value::Array(edits);
+    }
+    arguments
+}
+
+/// 精确替换文本，要求 old_text 恰好出现一次；一次调用可批量多替换。
 pub struct EditTool;
 
 #[async_trait]
@@ -155,19 +187,20 @@ impl ToolDefinition for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace an exact text occurrence in a file. Read the file first and provide a unique, exact old_text."
+        "Replace exact text blocks in a file. Read the file first and provide a unique, exact old_text for each edit."
     }
 
     fn parameters(&self) -> &Value {
-        const SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}"#;
+        const SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"file_path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path"]}"#;
         static SCHEMA_VALUE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
         SCHEMA_VALUE.get_or_init(|| serde_json::from_str(SCHEMA).expect("valid schema"))
     }
 
     fn write_target(&self, arguments: &Value) -> Option<PathBuf> {
         arguments
-            .get("path")?
-            .as_str()
+            .get("path")
+            .or_else(|| arguments.get("file_path"))
+            .and_then(Value::as_str)
             .map(|path| tc_core::normalize_write_target(Path::new(path)))
     }
 
@@ -175,40 +208,55 @@ impl ToolDefinition for EditTool {
         &self,
         _id: &str,
         arguments: Value,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
         _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
     ) -> ToolResult {
-        let args: EditArgs = match parse(&arguments) {
+        let args: EditArgs = match parse(&prepare_arguments(arguments)) {
             Ok(args) => args,
             Err(result) => return result,
         };
         let path = Path::new(&args.path);
         let path_display = args.path.clone();
+        if cancel.is_cancelled() {
+            return ToolResult::error("cancelled");
+        }
         crate::fslock::with_path_lock(path, async {
+            if cancel.is_cancelled() {
+                return ToolResult::error("cancelled");
+            }
             let (text, len, mtime) = match crate::fsutil::read_with_snapshot(path) {
                 Ok(snapshot) => snapshot,
                 Err(error) => return ToolResult::error(format!("read failed: {error}")),
             };
-            let mut parts = text.splitn(3, &args.old_text);
-            let before = parts.next().unwrap_or_default();
-            let after_first = parts.next();
-            let after_second = parts.next();
-            if after_first.is_none() {
-                return ToolResult::error("old_text not found");
+            let updated = match crate::edit_match::apply_edits(&text, &args.edits, &args.path) {
+                Ok(updated) => updated,
+                Err(error) => return ToolResult::error(error.to_string()),
+            };
+            if cancel.is_cancelled() {
+                return ToolResult::error("cancelled");
             }
-            if after_second.is_some() {
-                return ToolResult::error("old_text is not unique");
-            }
-            let updated = format!(
-                "{before}{}{}",
-                args.new_text,
-                after_first.unwrap_or_default()
-            );
             if let Err(error) = crate::fsutil::check_unchanged(path, len, mtime) {
                 return ToolResult::error(error);
             }
             match crate::fsutil::atomic_write(path, &updated) {
-                Ok(()) => ToolResult::ok(format!("edited {path_display}")),
+                Ok(()) => {
+                    let (diff, first_changed_line) =
+                        crate::edit_match::generate_diff(&text, &updated);
+                    let mut details = serde_json::Map::new();
+                    details.insert("diff".to_owned(), Value::String(diff));
+                    details.insert(
+                        "first_changed_line".to_owned(),
+                        Value::from(first_changed_line),
+                    );
+                    ToolResult {
+                        content: format!(
+                            "Successfully replaced {} block(s) in {path_display}.",
+                            args.edits.len()
+                        ),
+                        is_error: false,
+                        details: Value::Object(details),
+                    }
+                }
                 Err(error) => ToolResult::error(format!("write failed: {error}")),
             }
         })
@@ -443,9 +491,9 @@ mod tests {
                 .contains("Use write only for new files or complete rewrites.")
         );
         assert!(
-            EditTool
-                .description()
-                .contains("Read the file first and provide a unique, exact old_text.")
+            EditTool.description().contains(
+                "Read the file first and provide a unique, exact old_text for each edit."
+            )
         );
     }
 
@@ -575,6 +623,7 @@ mod tests {
             )
             .await;
         assert!(missing.is_error);
+        assert!(missing.content.contains("edits[0] not found"));
 
         let ambiguous = EditTool
             .execute(
@@ -585,7 +634,206 @@ mod tests {
             )
             .await;
         assert!(ambiguous.is_error);
+        assert!(
+            ambiguous
+                .content
+                .contains("edits[0] old_text is not unique")
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two two");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_success_result_carries_diff_details() {
+        let root =
+            std::env::temp_dir().join(format!("toycode-tools-details-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two").unwrap();
+        let cancel = CancellationToken::new();
+
+        let edited = EditTool
+            .execute(
+                "e",
+                args(json!({"path": path, "edits": [{"old_text": "one", "new_text": "ONE"}]})),
+                cancel.clone(),
+                None,
+            )
+            .await;
+        assert!(!edited.is_error);
+        let diff = edited.details.get("diff").and_then(Value::as_str);
+        assert!(diff.is_some(), "details should carry diff");
+        assert!(diff.unwrap().contains("-one"));
+        assert_eq!(
+            edited
+                .details
+                .get("first_changed_line")
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_applies_multiple_edits_in_one_call() {
+        let root = std::env::temp_dir().join(format!("toycode-tools-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two three").unwrap();
+        let cancel = CancellationToken::new();
+
+        let edited = EditTool
+            .execute(
+                "e",
+                args(json!({
+                    "path": path,
+                    "edits": [
+                        {"old_text": "one", "new_text": "ONE"},
+                        {"old_text": "three", "new_text": "THREE"}
+                    ]
+                })),
+                cancel.clone(),
+                None,
+            )
+            .await;
+        assert!(!edited.is_error);
+        assert_eq!(
+            edited.content,
+            format!("Successfully replaced 2 block(s) in {path}.")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ONE two THREE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_accepts_edits_as_json_string() {
+        let root = std::env::temp_dir().join(format!("toycode-tools-str-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two").unwrap();
+        let cancel = CancellationToken::new();
+
+        let edited = EditTool
+            .execute(
+                "e",
+                args(json!({
+                    "path": path,
+                    "edits": "[{\"old_text\": \"one\", \"new_text\": \"ONE\"}]"
+                })),
+                cancel.clone(),
+                None,
+            )
+            .await;
+        assert!(!edited.is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ONE two");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_accepts_single_edits_object() {
+        let root = std::env::temp_dir().join(format!("toycode-tools-obj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two").unwrap();
+        let cancel = CancellationToken::new();
+
+        let edited = EditTool
+            .execute(
+                "e",
+                args(json!({
+                    "path": path,
+                    "edits": {"old_text": "one", "new_text": "ONE"}
+                })),
+                cancel.clone(),
+                None,
+            )
+            .await;
+        assert!(!edited.is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ONE two");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_write_target_accepts_file_path_alias() {
+        let target = EditTool.write_target(&json!({"file_path": "some/dir/a.txt"}));
+        let expected = tc_core::normalize_write_target(Path::new("some/dir/a.txt"));
+        assert_eq!(target, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_empty_edits_and_empty_old_text() {
+        let root = std::env::temp_dir().join(format!("toycode-tools-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two").unwrap();
+        let cancel = CancellationToken::new();
+
+        let no_edits = EditTool
+            .execute("e1", args(json!({"path": path})), cancel.clone(), None)
+            .await;
+        assert!(no_edits.is_error);
+        assert!(no_edits.content.contains("no edits provided"));
+
+        let empty_old = EditTool
+            .execute(
+                "e2",
+                args(json!({"path": path, "edits": [{"old_text": "", "new_text": "x"}]})),
+                cancel,
+                None,
+            )
+            .await;
+        assert!(empty_old.is_error);
+        assert!(
+            empty_old
+                .content
+                .contains("edits[0] old_text must not be empty")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_overlapping_and_identical_edits() {
+        let root = std::env::temp_dir().join(format!("toycode-tools-ovl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, "one two three").unwrap();
+        let cancel = CancellationToken::new();
+
+        let overlapping = EditTool
+            .execute(
+                "e1",
+                args(json!({
+                    "path": path,
+                    "edits": [
+                        {"old_text": "one two", "new_text": "X"},
+                        {"old_text": "two three", "new_text": "Y"}
+                    ]
+                })),
+                cancel.clone(),
+                None,
+            )
+            .await;
+        assert!(overlapping.is_error);
+        assert!(overlapping.content.contains("overlap"));
+
+        let identical = EditTool
+            .execute(
+                "e2",
+                args(json!({"path": path, "edits": [{"old_text": "one", "new_text": "one"}]})),
+                cancel,
+                None,
+            )
+            .await;
+        assert!(identical.is_error);
+        assert!(identical.content.contains("no changes made"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two three");
         let _ = std::fs::remove_dir_all(&root);
     }
 

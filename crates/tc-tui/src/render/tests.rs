@@ -321,6 +321,7 @@ fn tool_output_has_full_width_background() {
         started_at: None,
         duration_ms: Some(100),
         expanded: true,
+        details: Value::Null,
     });
     let lines = build_lines(&view, 20);
     let output_lines: Vec<_> = lines
@@ -368,6 +369,7 @@ fn message_blocks_have_vertical_padding() {
         started_at: None,
         duration_ms: Some(100),
         expanded: true,
+        details: Value::Null,
     });
     let lines = build_lines(&view, 20);
     let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
@@ -398,6 +400,7 @@ fn wrapped_command_lines_have_full_width_background() {
         started_at: None,
         duration_ms: Some(100),
         expanded: true,
+        details: Value::Null,
     });
     let width = 30;
     let lines = build_lines(&view, width);
@@ -432,6 +435,7 @@ fn blocks_cover_full_width_including_last_column() {
         started_at: None,
         duration_ms: Some(100),
         expanded: true,
+        details: Value::Null,
     });
     let lines = build_lines(&view, 60);
     let user = lines
@@ -538,6 +542,7 @@ fn bash_command_renders_in_body_not_title() {
         started_at: None,
         duration_ms: Some(100),
         expanded: true,
+        details: Value::Null,
     });
     let lines = build_lines(&view, 40);
     let rendered = lines
@@ -1452,4 +1457,78 @@ fn pending_uses_same_style_as_final_assistant() {
             "style differs at line {index}"
         );
     }
+}
+
+#[test]
+fn edit_details_diff_renders_after_output() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "edit".to_owned(),
+        arguments: serde_json::json!({ "path": "a.txt" }),
+        output: "Successfully replaced 1 block(s) in a.txt.".to_owned(),
+        is_error: false,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(10),
+        expanded: true,
+        details: serde_json::json!({
+            "diff": "@@ -1 +1 @@\n-one\n+two\n",
+            "first_changed_line": 1,
+        }),
+    });
+    let lines = build_lines(&view, 40);
+    let joined: String = lines.iter().map(|line| format!("{line:?}")).collect();
+    assert!(joined.contains("-one"), "diff removed line should render");
+    assert!(joined.contains("+two"), "diff added line should render");
+}
+
+#[test]
+fn edit_details_diff_folds_when_not_expanded() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    let mut diff = String::from("@@ -1 +1 @@\n");
+    for i in 0..30 {
+        diff.push_str(&format!("-l{i}\n"));
+    }
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "edit".to_owned(),
+        arguments: serde_json::json!({ "path": "a.txt" }),
+        output: "ok".to_owned(),
+        is_error: false,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(10),
+        expanded: false,
+        details: serde_json::json!({ "diff": diff }),
+    });
+    let lines = build_lines(&view, 40);
+    let joined: String = lines.iter().map(|line| format!("{line:?}")).collect();
+    assert!(
+        joined.contains("more diff lines"),
+        "long diff should fold with hint"
+    );
+}
+
+#[test]
+fn tool_details_without_diff_key_renders_nothing() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "read".to_owned(),
+        arguments: serde_json::json!({ "path": "a.txt" }),
+        output: "file content".to_owned(),
+        is_error: false,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(10),
+        expanded: true,
+        details: Value::Null,
+    });
+    let lines = build_lines(&view, 40);
+    let joined: String = lines.iter().map(|line| format!("{line:?}")).collect();
+    assert!(!joined.contains("@@"), "null details must not render diff");
 }

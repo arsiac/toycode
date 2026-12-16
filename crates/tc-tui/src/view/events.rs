@@ -72,6 +72,7 @@ impl ViewState {
                 started_at: Some(Instant::now()),
                 duration_ms: None,
                 expanded: false,
+                details: Value::Null,
             }),
             AgentEvent::ToolExecutionUpdate { id, output, .. } => {
                 if let Some(Entry::Tool { output: target, .. }) = self.find_tool(&id) {
@@ -85,6 +86,7 @@ impl ViewState {
                     finished,
                     started_at,
                     duration_ms,
+                    details,
                     ..
                 }) = self.find_tool(&id)
                 {
@@ -92,6 +94,7 @@ impl ViewState {
                     *is_error = result.is_error;
                     *finished = true;
                     *duration_ms = started_at.map(|start| start.elapsed().as_millis() as u64);
+                    *details = result.details.clone();
                 }
             }
             AgentEvent::TurnEnd { .. } => {}

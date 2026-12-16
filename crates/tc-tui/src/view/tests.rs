@@ -890,6 +890,7 @@ fn live_elapsed_tool_detection_excludes_replayed_and_shell_tools() {
         started_at: None,
         duration_ms: None,
         expanded: false,
+        details: Value::Null,
     });
     assert!(
         !view.has_live_elapsed_tool(),

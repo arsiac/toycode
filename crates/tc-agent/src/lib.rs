@@ -16,6 +16,8 @@ pub mod skills;
 pub mod tools;
 pub mod tune;
 
+mod edit_match;
+
 pub use app::run;
 
 /// 非交互模式因停止原因返回的错误，Display 文案供 main 打印。

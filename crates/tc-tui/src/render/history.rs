@@ -120,6 +120,7 @@ pub(super) fn build_entry_lines(view: &ViewState, width: usize) -> Vec<Line<'sta
                 started_at,
                 duration_ms,
                 expanded,
+                details,
                 ..
             } => {
                 let (fg, bg) = if !*finished {
@@ -170,6 +171,32 @@ pub(super) fn build_entry_lines(view: &ViewState, width: usize) -> Vec<Line<'sta
                 };
                 for part in shown {
                     push_filled(&mut block, &format!("  {part}"), output_style, width);
+                }
+                // edit 工具的 diff 预览：仅渲染带 diff 键的非空 details，受折叠上限约束。
+                if name != "bash"
+                    && name != "powershell"
+                    && let Some(diff) = details.get("diff").and_then(Value::as_str)
+                    && !diff.is_empty()
+                {
+                    let diff_lines: Vec<&str> = diff.lines().collect();
+                    let diff_limit = 10;
+                    let diff_hidden = diff_lines.len().saturating_sub(diff_limit);
+                    let diff_shown: &[&str] = if *expanded {
+                        &diff_lines
+                    } else {
+                        &diff_lines[..diff_lines.len().min(diff_limit)]
+                    };
+                    for part in diff_shown {
+                        push_filled(&mut block, &format!("  {part}"), output_style, width);
+                    }
+                    if !*expanded && diff_hidden > 0 {
+                        push_filled(
+                            &mut block,
+                            &format!("  ... {diff_hidden} more diff lines (expand to view)"),
+                            output_style,
+                            width,
+                        );
+                    }
                 }
                 if !*expanded && hidden > 0 {
                     push_filled(
