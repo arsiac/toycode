@@ -8,6 +8,7 @@ pub mod fslock;
 pub mod fsutil;
 pub mod instructions;
 pub mod model;
+pub mod model_cache;
 pub mod run_once;
 pub mod run_tui;
 pub mod session;

@@ -3,6 +3,7 @@
 use std::pin::Pin;
 
 use futures::Stream;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -57,8 +58,8 @@ impl Model {
     }
 }
 
-/// 从 OpenAI 兼容端点发现的模型元数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 从 OpenAI 兼容端点发现的模型元数据；可序列化为目录缓存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
     /// 模型 ID。
     pub id: String,
