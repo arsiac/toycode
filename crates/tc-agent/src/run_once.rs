@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use crate::compact;
 use crate::context;
 use crate::session::{Session, SessionManager};
-use tc_ai::{Model, OpenAiProvider, Provider};
+use tc_ai::{LlmProvider, Model, Provider};
 use tc_config::{self, Config, Env, ModelOverride, Profile};
 use tc_core::{
     AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentRunOutcome,
@@ -48,7 +48,7 @@ pub(crate) struct RunOnceParams<'a> {
     /// 全局配置。
     pub(crate) config: &'a Config,
     /// 模型提供者。
-    pub(crate) provider: &'a OpenAiProvider,
+    pub(crate) provider: &'a LlmProvider,
     /// 本次使用的模型。
     pub(crate) model: &'a Model,
     /// 扩展注册表。
@@ -647,7 +647,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let env = run_once_env(&root);
         let config = run_once_config(2);
-        let provider = tc_ai::OpenAiProvider::new(base_url, "test-key");
+        let provider = tc_ai::LlmProvider::from(tc_ai::OpenAiProvider::new(base_url, "test-key"));
         let model = Model::with_options("m", "openai-completions", 128_000, false, None);
         let mut choices = Vec::new();
         let extensions = Arc::new(tc_core::ExtensionRegistry::with_tools(
@@ -737,7 +737,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let env = run_once_env(&root);
         let config = run_once_config(5);
-        let provider = tc_ai::OpenAiProvider::new(base_url, "test-key");
+        let provider = tc_ai::LlmProvider::from(tc_ai::OpenAiProvider::new(base_url, "test-key"));
         let model = Model::with_options("m", "openai-completions", 128_000, false, None);
         let mut choices = Vec::new();
         let extensions = Arc::new(tc_core::ExtensionRegistry::with_tools(

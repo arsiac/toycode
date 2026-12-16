@@ -7,7 +7,7 @@ pub(super) struct SessionCtx<'a> {
     pub(super) hints: &'a mpsc::UnboundedSender<String>,
     pub(super) manager: &'a mut SessionManager,
     pub(super) session: &'a mut Session,
-    pub(super) provider: &'a OpenAiProvider,
+    pub(super) provider: &'a LlmProvider,
     pub(super) model: &'a Model,
     pub(super) events: &'a mpsc::UnboundedSender<AgentEvent>,
     pub(super) model_info: &'a mpsc::UnboundedSender<String>,

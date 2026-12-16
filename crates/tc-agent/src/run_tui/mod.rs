@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::context;
 use crate::session::{ForkResult, Session, SessionManager};
-use tc_ai::{Model, OpenAiProvider};
+use tc_ai::{LlmProvider, Model};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{
     AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentRunOutcome,
@@ -57,7 +57,7 @@ use session::*;
 pub(crate) struct TuiRun<'a> {
     pub(crate) env: &'a Env,
     pub(crate) config: &'a Config,
-    pub(crate) provider: OpenAiProvider,
+    pub(crate) provider: LlmProvider,
     pub(crate) model: Model,
     pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
     pub(crate) extensions: Arc<ExtensionRegistry>,

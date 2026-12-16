@@ -35,7 +35,7 @@ pub(super) struct IdleCtx<'a> {
     pub(super) extensions: &'a Arc<ExtensionRegistry>,
     pub(super) manager: &'a mut SessionManager,
     pub(super) session: &'a mut Session,
-    pub(super) provider: &'a mut OpenAiProvider,
+    pub(super) provider: &'a mut LlmProvider,
     pub(super) model: &'a mut Model,
     pub(super) tune_state: &'a mut TuneState,
     pub(super) overrides: &'a mut Vec<ModelOverride>,
@@ -47,7 +47,7 @@ pub(super) struct IdleCtx<'a> {
 
 /// 运行链的借用视图：共享借用字段与 agent future 兼容，可变字段与其不相交。
 pub(super) struct RunCtx<'a> {
-    pub(super) provider: &'a OpenAiProvider,
+    pub(super) provider: &'a LlmProvider,
     pub(super) model: &'a Model,
     pub(super) extensions: &'a Arc<ExtensionRegistry>,
     pub(super) cancel: &'a CancellationToken,

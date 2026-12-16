@@ -10,7 +10,7 @@ use crate::extensions::{PathGuardExtension, PlanModeExtension};
 use crate::instructions;
 use crate::session::{Session, SessionManager};
 use crate::tools::{configured_registry, default_definitions, enabled_tool_names};
-use tc_ai::{Model, OpenAiProvider};
+use tc_ai::{LlmProvider, Model};
 use tc_config::{self, Config, Env, Profile};
 use tc_core::{AgentMessage, ContextTransform, ExtensionRegistry, wrap_tool_definition};
 use tracing::{debug, info, warn};
@@ -209,7 +209,7 @@ pub(crate) async fn handle_command(
     command: &str,
     config: &Config,
     env: &Env,
-    provider: &OpenAiProvider,
+    provider: &LlmProvider,
     model: &Model,
     choices: &mut Vec<tc_config::ModelChoice>,
     overrides: &[tc_config::ModelOverride],
@@ -447,7 +447,10 @@ fn choose_start_model<'a>(
 
 /// 校验服务商类型白名单。
 fn validate_provider_kind(kind: &str) -> std::result::Result<(), String> {
-    if matches!(kind, "openai-completions" | "openai-responses") {
+    if matches!(
+        kind,
+        "openai-completions" | "openai-responses" | "anthropic"
+    ) {
         Ok(())
     } else {
         Err(format!("unsupported provider kind: {kind}"))
@@ -608,6 +611,7 @@ mod tests {
     fn provider_kind_whitelist_rejects_legacy_openai() {
         assert!(validate_provider_kind("openai-completions").is_ok());
         assert!(validate_provider_kind("openai-responses").is_ok());
+        assert!(validate_provider_kind("anthropic").is_ok());
         assert_eq!(
             validate_provider_kind("openai").unwrap_err(),
             "unsupported provider kind: openai"
@@ -978,7 +982,7 @@ mod tests {
             overrides: Vec::new(),
             providers: std::collections::BTreeMap::new(),
         };
-        let provider = OpenAiProvider::new("http://localhost", "k");
+        let provider = LlmProvider::from(tc_ai::OpenAiProvider::new("http://localhost", "k"));
         let model = Model::new("m", "fake");
         let mut choices = Vec::new();
 

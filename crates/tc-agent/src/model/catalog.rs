@@ -1,7 +1,7 @@
 //! 模型目录发现、缓存刷新与失败降级。
 
 use crate::model_cache;
-use tc_ai::{DiscoveredModel, OpenAiProvider};
+use tc_ai::{DiscoveredModel, LlmProvider};
 use tc_config::{self, Config, DefaultConfig, Env, Profile, ProviderEntry};
 use tracing::{debug, warn};
 
@@ -165,12 +165,24 @@ async fn refresh_catalog_inner(
                 };
                 let fetch = match api_key.clone() {
                     Some(key) => {
-                        let provider = OpenAiProvider::with_client_timeout(
-                            entry.base_url.clone(),
-                            key,
-                            client.clone(),
-                            params.per_request_secs,
-                        );
+                        // 模型发现端点与 stream 协议无关：OpenAI 两种 kind 均用
+                        // 默认 Completions，Anthropic 用原生双头。
+                        let provider: LlmProvider = match entry.kind.as_str() {
+                            "anthropic" => tc_ai::AnthropicProvider::with_client_timeout(
+                                entry.base_url.clone(),
+                                key,
+                                client.clone(),
+                                params.per_request_secs,
+                            )
+                            .into(),
+                            _ => tc_ai::OpenAiProvider::with_client_timeout(
+                                entry.base_url.clone(),
+                                key,
+                                client.clone(),
+                                params.per_request_secs,
+                            )
+                            .into(),
+                        };
                         match provider.fetch_models().await {
                             Ok(models) => Ok(models),
                             Err(error) => Err(discovery_failure_reason(&error)),

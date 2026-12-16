@@ -226,7 +226,7 @@ async fn idle_unknown_command_emits_hint() {
     let extensions = Arc::new(ExtensionRegistry::new());
     let mut manager = SessionManager::in_memory();
     let mut session = manager.create().unwrap();
-    let mut provider = OpenAiProvider::new("http://localhost", "k");
+    let mut provider = LlmProvider::from(tc_ai::OpenAiProvider::new("http://localhost", "k"));
     let mut model = Model::new("m", "fake");
     let mut tune_state = TuneState::load(Profile::current(), &env);
     let mut overrides = Vec::new();
@@ -267,7 +267,7 @@ async fn running_rejects_resume_with_hint() {
     };
     let mut manager = SessionManager::in_memory();
     let mut session = manager.create().unwrap();
-    let provider = OpenAiProvider::new("http://localhost", "k");
+    let provider = LlmProvider::from(tc_ai::OpenAiProvider::new("http://localhost", "k"));
     let model = Model::new("m", "fake");
     let extensions = Arc::new(ExtensionRegistry::new());
     let cancel = CancellationToken::new();
@@ -308,7 +308,7 @@ async fn running_queues_model_switch() {
     };
     let mut manager = SessionManager::in_memory();
     let mut session = manager.create().unwrap();
-    let provider = OpenAiProvider::new("http://localhost", "k");
+    let provider = LlmProvider::from(tc_ai::OpenAiProvider::new("http://localhost", "k"));
     let model = Model::new("m", "fake");
     let extensions = Arc::new(ExtensionRegistry::new());
     let cancel = CancellationToken::new();
@@ -612,7 +612,7 @@ async fn lineage_command_writes_to_info_not_hint() {
     let mut manager = SessionManager::in_memory();
     let mut session = manager.create().unwrap();
     session.append(AgentMessage::user("hello"));
-    let provider = tc_ai::OpenAiProvider::new("http://localhost", "k");
+    let provider = LlmProvider::from(tc_ai::OpenAiProvider::new("http://localhost", "k"));
     let model = Model::new("m", "fake");
     let mut session_ctx = SessionCtx {
         hints: &hint_tx,

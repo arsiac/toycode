@@ -44,7 +44,7 @@ hard_reserve_tokens = 2048
 # Add a provider to get started:
 # [provider.myapi]
 # name = "My API"
-# kind = "openai-completions" # or "openai-responses"
+# kind = "openai-completions" # or "openai-responses" / "anthropic" (Anthropic Messages API)
 # base_url = "https://api.example.com/v1"
 # api_key_env = "MY_API_KEY"
 # env_file = ".env"

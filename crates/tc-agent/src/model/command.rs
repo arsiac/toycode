@@ -2,7 +2,7 @@
 
 use super::{refresh_catalog, runtime_from_choice};
 use crate::tune::apply_all_overrides;
-use tc_ai::{Model, OpenAiProvider};
+use tc_ai::{LlmProvider, Model};
 use tc_config::{self, Config, Env, ModelOverride};
 use tc_core::AgentEvent;
 use tc_tui::{ModelChoiceInfo, ModelUi};
@@ -49,7 +49,7 @@ fn open_model_selector(
 }
 
 /// 记录切换后实际生效的模型参数。
-fn log_model_switched(model: &Model, provider: &OpenAiProvider) {
+fn log_model_switched(model: &Model, provider: &LlmProvider) {
     info!(
         provider = %model.provider,
         model = %model.id,
@@ -68,7 +68,7 @@ pub(crate) struct ModelCmdCtx<'a> {
     pub(crate) env: &'a Env,
     pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
     pub(crate) overrides: &'a [ModelOverride],
-    pub(crate) provider: &'a mut OpenAiProvider,
+    pub(crate) provider: &'a mut LlmProvider,
     pub(crate) model: &'a mut Model,
     pub(crate) model_ui_tx: &'a mpsc::UnboundedSender<ModelUi>,
     pub(crate) info_tx: &'a mpsc::UnboundedSender<String>,
@@ -138,7 +138,7 @@ pub(crate) async fn apply_model_command(
 pub(crate) fn select_model_runtime(
     spec: &str,
     choices: &[tc_config::ModelChoice],
-    provider: &mut OpenAiProvider,
+    provider: &mut LlmProvider,
     model: &mut Model,
     info_tx: &mpsc::UnboundedSender<String>,
     notice_tx: &mpsc::UnboundedSender<String>,

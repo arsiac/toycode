@@ -1,6 +1,6 @@
 //! 模型候选选择、运行时 provider/model 构建与列表格式化。
 
-use tc_ai::{Model, OpenAiProtocol, OpenAiProvider};
+use tc_ai::{AnthropicProvider, LlmProvider, Model};
 
 /// 按 provider 与可选模型 ID 从目录中选取启动模型。
 pub(crate) fn select_choice<'a>(
@@ -35,27 +35,35 @@ pub(crate) fn select_choice<'a>(
 /// 用候选重建运行时 provider 与 model。
 pub(crate) fn runtime_from_choice(
     choice: &tc_config::ModelChoice,
-) -> Result<(OpenAiProvider, Model), tc_config::ModelChoiceError> {
-    let protocol = match choice.kind.as_str() {
-        "openai-completions" => OpenAiProtocol::Completions,
-        "openai-responses" => OpenAiProtocol::Responses,
-        _ => {
-            return Err(tc_config::ModelChoiceError::UnsupportedKind(
-                choice.kind.clone(),
-            ));
-        }
-    };
+) -> Result<(LlmProvider, Model), tc_config::ModelChoiceError> {
     let api_key = choice
         .api_key
         .clone()
         .ok_or_else(|| tc_config::ModelChoiceError::ApiKeyMissing(choice.provider.clone()))?;
-    let provider = OpenAiProvider::with_timeout_and_protocol(
-        choice.base_url.clone(),
-        api_key,
-        choice.timeout,
-        protocol,
-    )
-    .with_max_retries(choice.max_retries);
+    let provider = if choice.kind == "anthropic" {
+        AnthropicProvider::with_timeout(choice.base_url.clone(), api_key, choice.timeout)
+            .with_max_retries(choice.max_retries)
+            .into()
+    } else {
+        // OpenAI 两种 kind 映射对应协议；其余（含遗留 "openai"）仍报不支持。
+        let protocol = match choice.kind.as_str() {
+            "openai-completions" => tc_ai::OpenAiProtocol::Completions,
+            "openai-responses" => tc_ai::OpenAiProtocol::Responses,
+            _ => {
+                return Err(tc_config::ModelChoiceError::UnsupportedKind(
+                    choice.kind.clone(),
+                ));
+            }
+        };
+        tc_ai::OpenAiProvider::with_timeout_and_protocol(
+            choice.base_url.clone(),
+            api_key,
+            choice.timeout,
+            protocol,
+        )
+        .with_max_retries(choice.max_retries)
+        .into()
+    };
     let mut model = Model::with_options(
         choice.model.id.clone(),
         choice.provider.clone(),
@@ -150,6 +158,11 @@ mod tests {
             runtime_from_choice(&legacy),
             Err(tc_config::ModelChoiceError::UnsupportedKind(_))
         ));
+
+        let mut anthropic = test_choice("local", "a", Some("key"));
+        anthropic.kind = "anthropic".to_owned();
+        let (provider, _) = runtime_from_choice(&anthropic).unwrap();
+        assert_eq!(tc_ai::Provider::id(&provider), "anthropic");
 
         let no_key = test_choice("local", "a", None);
         assert!(matches!(
