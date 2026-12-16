@@ -37,6 +37,10 @@ impl ViewState {
         self.usage = Usage::default();
         self.scroll = ScrollState::Follow;
         self.scroll_offset = 0;
+        // 新会话不残留上一个会话的输入历史，否则上箭头会翻出旧会话输入。
+        self.history.clear();
+        self.history_index = 0;
+        self.history_draft = None;
         self.entries.push(Entry::Help(WELCOME_TEXT.to_owned()));
     }
 
@@ -140,6 +144,8 @@ impl ViewState {
         if self.history.is_empty() {
             return;
         }
+        // 防御：history_index 与 history 不同步时先收敛，避免直接索引越界 panic。
+        self.history_index = self.history_index.min(self.history.len());
         // 从当前新行离开时暂存草稿，保证返回时可恢复。
         if self.history_index == self.history.len() {
             self.history_draft = Some(self.input_text());
@@ -160,6 +166,8 @@ impl ViewState {
         if self.history.is_empty() || self.history_index == self.history.len() {
             return;
         }
+        // 防御：history_index 与 history 不同步时先收敛，避免索引越界 panic。
+        self.history_index = self.history_index.min(self.history.len());
         self.history_index = (self.history_index + 1).min(self.history.len());
         let text = if self.history_index == self.history.len() {
             // 回到当前新行时恢复暂存草稿。

@@ -8,8 +8,180 @@ use tc_tui::{ModelChoiceInfo, ModelUi};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use std::time::Duration;
+
 /// 模型目录刷新超时，失败时降级为已有缓存。
 const CATALOG_REFRESH_TIMEOUT_SECS: u64 = 15;
+/// 全部 provider 目录刷新的整体 deadline；超时按刷新失败、保留缓存处理。
+const CATALOG_REFRESH_TOTAL_TIMEOUT_SECS: u64 = 30;
+
+/// 目录刷新的可测试入口：时长参数从常量默认值注入，测试可传短值。
+pub(crate) async fn refresh_catalog(
+    config: &Config,
+    env: &Env,
+    choices: &mut Vec<tc_config::ModelChoice>,
+    only: Option<&str>,
+) -> CatalogReport {
+    refresh_catalog_inner(
+        config,
+        env,
+        choices,
+        only,
+        CATALOG_REFRESH_TIMEOUT_SECS,
+        CATALOG_REFRESH_TOTAL_TIMEOUT_SECS,
+    )
+    .await
+}
+
+async fn refresh_catalog_inner(
+    config: &Config,
+    env: &Env,
+    choices: &mut Vec<tc_config::ModelChoice>,
+    only: Option<&str>,
+    per_request_secs: u64,
+    total_secs: u64,
+) -> CatalogReport {
+    let targets: Vec<_> = config
+        .providers
+        .iter()
+        .filter(|(id, _)| only.is_none_or(|selected| selected == id.as_str()))
+        .filter(|(id, _)| !choices.iter().any(|choice| choice.provider == id.as_str()))
+        .map(|(id, entry)| (id.clone(), entry.clone()))
+        .collect();
+    if targets.is_empty() {
+        return CatalogReport {
+            status: "Model catalogs refreshed.".to_owned(),
+            failures: Vec::new(),
+        };
+    }
+    // 文案分母：本轮目标 provider 数量，targets 会被 move 进 future。
+    let total_providers = targets.len();
+    let targets_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    // 共用带总超时的 client：连接池共享，且超时覆盖每个请求的
+    // 连接+响应全程——reqwest 默认无超时，半开连接会让 send().await
+    // 永不返回而拖死整个启动。
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(per_request_secs))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return CatalogReport {
+                status: format!("model catalog refresh failed: {error}"),
+                failures: targets
+                    .into_iter()
+                    .map(|(id, _)| (id, "failed to build HTTP client".to_owned()))
+                    .collect(),
+            };
+        }
+    };
+    // 超时兜底只报总数，具体 provider 无法区分；分母先取出。
+    let deadline_failed = total_providers;
+    let found_or_deadline = tokio::time::timeout(
+        Duration::from_secs(total_secs),
+        futures::future::join_all(targets.into_iter().map(|(id, entry)| {
+            let client = &client;
+            async move {
+                let resolved = config.resolve(Some(&id), env);
+                let api_key = resolved.as_ref().ok().map(|value| value.api_key.clone());
+                let reason = match resolved {
+                    Ok(_) => None,
+                    Err(error) => {
+                        let issue = tc_config::diagnose_api_key(&entry, env);
+                        warn!(provider = %id, error = %error, "provider key resolution failed");
+                        Some(
+                            issue
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| error.to_string()),
+                        )
+                    }
+                };
+                let models = match api_key.clone() {
+                    Some(key) => {
+                        let provider = OpenAiProvider::with_client_timeout(
+                            entry.base_url.clone(),
+                            key,
+                            client.clone(),
+                            per_request_secs,
+                        );
+                        match provider.fetch_models().await {
+                            Ok(models) => Ok(models),
+                            Err(error) => Err(discovery_failure_reason(&error)),
+                        }
+                    }
+                    None => Err(reason.expect("resolution failure always has a reason")),
+                };
+                (id.clone(), entry.clone(), api_key, models)
+            }
+        })),
+    )
+    .await;
+    let found = match found_or_deadline {
+        Ok(found) => found,
+        Err(_) => {
+            warn!(
+                deadline_secs = total_secs,
+                providers = deadline_failed,
+                "model catalog refresh exceeded total deadline; showing cached models"
+            );
+            // 30s 兜底：超时后任务被 drop，已完成的候选无法与挂起的区分。
+            // 如实报告刷新未完成——把本轮目标 provider 全部记为失败，
+            // status 走"Could not refresh"降级文案，而不是假装成功。
+            let failures: Vec<(String, String)> = config
+                .providers
+                .keys()
+                .filter(|id| targets_ids.contains(id))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        "catalog refresh exceeded total deadline; cached models shown".to_owned(),
+                    )
+                })
+                .collect();
+            return CatalogReport {
+                status: format!(
+                    "Could not refresh {} of {} provider(s); showing cached models",
+                    failures.len(),
+                    deadline_failed
+                ),
+                failures,
+            };
+        }
+    };
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for (id, entry, api_key, models) in found {
+        match models {
+            Ok(models) => {
+                for item in models {
+                    choices.push(discovered_choice(
+                        &id,
+                        &entry,
+                        api_key.clone(),
+                        item,
+                        &config.defaults,
+                    ));
+                }
+            }
+            Err(reason) => {
+                warn!(provider = %id, error = %reason, "model catalog refresh failed");
+                failed.push((id, reason));
+            }
+        }
+    }
+    let status = if failed.is_empty() {
+        "Model catalogs refreshed.".to_owned()
+    } else {
+        format!(
+            "Could not refresh {} of {} provider(s); showing cached models",
+            failed.len(),
+            deadline_failed
+        )
+    };
+    CatalogReport {
+        status,
+        failures: failed,
+    }
+}
 
 /// 从端点发现结果构造模型候选。
 fn discovered_choice(
@@ -67,95 +239,6 @@ fn discovery_failure_reason(error: &tc_ai::Error) -> String {
         "API returned 401: check API key and base_url".to_owned()
     } else {
         error.to_string()
-    }
-}
-
-/// 按需刷新模型目录：只补尚无候选的 provider，失败保留缓存并返回状态文案。
-pub(crate) async fn refresh_catalog(
-    config: &Config,
-    env: &Env,
-    choices: &mut Vec<tc_config::ModelChoice>,
-    only: Option<&str>,
-) -> CatalogReport {
-    let targets: Vec<_> = config
-        .providers
-        .iter()
-        .filter(|(id, _)| only.is_none_or(|selected| selected == id.as_str()))
-        .filter(|(id, _)| !choices.iter().any(|choice| choice.provider == id.as_str()))
-        .collect();
-    if targets.is_empty() {
-        return CatalogReport {
-            status: "Model catalogs refreshed.".to_owned(),
-            failures: Vec::new(),
-        };
-    }
-    let found = futures::future::join_all(targets.into_iter().map(|(id, entry)| async move {
-        let resolved = config.resolve(Some(id), env);
-        let api_key = resolved.as_ref().ok().map(|value| value.api_key.clone());
-        let reason = match resolved {
-            Ok(_) => None,
-            Err(error) => {
-                let issue = tc_config::diagnose_api_key(entry, env);
-                warn!(provider = %id, error = %error, "provider key resolution failed");
-                Some(
-                    issue
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| error.to_string()),
-                )
-            }
-        };
-        let models = match api_key.clone() {
-            Some(key) => {
-                let provider = OpenAiProvider::with_timeout(
-                    entry.base_url.clone(),
-                    key,
-                    CATALOG_REFRESH_TIMEOUT_SECS,
-                );
-                match provider.fetch_models().await {
-                    Ok(models) => Ok(models),
-                    Err(error) => Err(discovery_failure_reason(&error)),
-                }
-            }
-            None => Err(reason.expect("resolution failure always has a reason")),
-        };
-        (id.clone(), entry.clone(), api_key, models)
-    }))
-    .await;
-    let mut failed: Vec<(String, String)> = Vec::new();
-    for (id, entry, api_key, models) in found {
-        match models {
-            Ok(models) => {
-                for item in models {
-                    choices.push(discovered_choice(
-                        &id,
-                        &entry,
-                        api_key.clone(),
-                        item,
-                        &config.defaults,
-                    ));
-                }
-            }
-            Err(reason) => {
-                warn!(provider = %id, error = %reason, "model catalog refresh failed");
-                failed.push((id, reason));
-            }
-        }
-    }
-    let status = if failed.is_empty() {
-        "Model catalogs refreshed.".to_owned()
-    } else {
-        let parts: Vec<_> = failed
-            .iter()
-            .map(|(id, reason)| format!("{id} ({reason})"))
-            .collect();
-        format!(
-            "Could not refresh {}; showing cached models.",
-            parts.join(", ")
-        )
-    };
-    CatalogReport {
-        status,
-        failures: failed,
     }
 }
 
@@ -466,7 +549,14 @@ mod tests {
         let config = config_with_provider("http://127.0.0.1:1/v1".to_owned(), None);
         let mut choices = Vec::new();
         let report = refresh_catalog(&config, &Env::default(), &mut choices, Some("p")).await;
-        assert!(report.status.contains("TOYCODE_TEST_KEY"));
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|(_, reason)| reason.contains("TOYCODE_TEST_KEY")),
+            "failures: {:?}",
+            report.failures
+        );
         assert!(report.failures.iter().any(|(id, _)| id == "p"));
     }
 
@@ -492,11 +582,18 @@ mod tests {
         let config = config_with_provider(format!("http://{address}/v1"), None);
         let mut choices = Vec::new();
         let report = refresh_catalog(&config, &env, &mut choices, Some("p")).await;
-        assert!(report.status.contains("401"), "status: {}", report.status);
         assert!(
-            report.status.contains("check API key"),
+            report.status.contains("Could not refresh"),
             "status: {}",
             report.status
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|(_, reason)| reason.contains("401")),
+            "failures: {:?}",
+            report.failures
         );
         assert!(report.failures.iter().any(|(id, _)| id == "p"));
     }
@@ -784,5 +881,39 @@ mod tests {
         choice.max_retries = 7;
         let (provider, _) = runtime_from_choice(&choice).unwrap();
         assert_eq!(provider.max_retries(), 7);
+    }
+    #[tokio::test]
+    async fn refresh_catalog_total_deadline_reports_honest_status() {
+        // server accept 后保持连接不回包：注入 total=1s、per_request=10s，
+        // 整体 deadline 先于 client timeout 触发，验证如实报告降级而非挂死。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                // 读请求后保持 socket 不回包，制造半开连接。
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+
+        let env = Env {
+            vars: [("TOYCODE_TEST_KEY".to_owned(), "key".to_owned())]
+                .into_iter()
+                .collect(),
+            ..Env::default()
+        };
+        let config = config_with_provider(format!("http://{address}/v1"), None);
+        let mut choices = Vec::new();
+        let report = refresh_catalog_inner(&config, &env, &mut choices, Some("p"), 10, 1).await;
+        assert!(
+            report.status.contains("Could not refresh"),
+            "status: {}",
+            report.status
+        );
+        assert!(report.failures.iter().any(|(id, _)| id == "p"));
     }
 }

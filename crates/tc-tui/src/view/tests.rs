@@ -953,3 +953,36 @@ fn failure_events_render_reason_as_error_entries() {
     });
     assert!(matches!(view.entries.last(), Some(Entry::Error(text)) if text == "provider error"));
 }
+
+#[test]
+fn reset_session_clears_input_history() {
+    let mut view = ViewState::new("/work", true);
+    view.remember("first prompt");
+    view.remember("second prompt");
+    assert_eq!(view.history.len(), 2);
+
+    view.reset_session();
+
+    assert!(
+        view.history.is_empty(),
+        "input history must not leak across sessions"
+    );
+    assert_eq!(view.history_index, 0);
+    assert!(view.history_draft.is_none());
+}
+
+#[test]
+fn history_navigation_with_desynced_index_does_not_panic() {
+    let mut view = ViewState::new("/work", true);
+    view.remember("only prompt");
+    // 人为构造 history_index 与 history.len() 不同步的状态，模拟待定位的
+    // panic 路径；防御必须收敛索引而不 panic。
+    view.history_index = view.history.len() + 5;
+
+    view.history_prev();
+    assert_eq!(view.input_text(), "only prompt");
+
+    // 回到当前新行时恢复暂存草稿（此时为空串），不 panic。
+    view.history_next();
+    assert_eq!(view.input_text(), "");
+}
