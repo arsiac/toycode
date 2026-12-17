@@ -472,6 +472,14 @@ mod tests {
             max_tokens: 16384,
             reasoning: true,
             reasoning_effort: None,
+            cache: tc_ai::CacheConfig {
+                cache_retention: tc_ai::CacheRetention::Short,
+                supports_long_cache_retention: false,
+                prompt_cache_key_mode: tc_ai::PromptCacheKeyMode::Auto,
+                session_affinity: tc_ai::SessionAffinity::Auto,
+                session_affinity_format: tc_ai::SessionAffinityFormat::Auto,
+                supports_explicit_prompt_cache_mode: false,
+            },
         };
         let mut choices = vec![tc_config::ModelChoice {
             provider: "p".to_owned(),
@@ -551,6 +559,14 @@ mod tests {
             max_tokens: 16384,
             reasoning: true,
             reasoning_effort: Some("low".to_owned()),
+            cache: tc_ai::CacheConfig {
+                cache_retention: tc_ai::CacheRetention::Short,
+                supports_long_cache_retention: false,
+                prompt_cache_key_mode: tc_ai::PromptCacheKeyMode::Auto,
+                session_affinity: tc_ai::SessionAffinity::Auto,
+                session_affinity_format: tc_ai::SessionAffinityFormat::Auto,
+                supports_explicit_prompt_cache_mode: false,
+            },
         };
         let mut choices = vec![tc_config::ModelChoice {
             provider: "p".to_owned(),
@@ -593,6 +609,14 @@ mod tests {
             max_tokens: 16384,
             reasoning: true,
             reasoning_effort: None,
+            cache: tc_ai::CacheConfig {
+                cache_retention: tc_ai::CacheRetention::Short,
+                supports_long_cache_retention: false,
+                prompt_cache_key_mode: tc_ai::PromptCacheKeyMode::Auto,
+                session_affinity: tc_ai::SessionAffinity::Auto,
+                session_affinity_format: tc_ai::SessionAffinityFormat::Auto,
+                supports_explicit_prompt_cache_mode: false,
+            },
         };
         let mut choices = vec![tc_config::ModelChoice {
             provider: "p".to_owned(),

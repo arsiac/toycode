@@ -72,6 +72,7 @@ pub(crate) fn runtime_from_choice(
         choice.model.reasoning_effort.clone(),
     );
     model.max_output_tokens = choice.model.max_tokens;
+    model.cache = choice.model.cache;
     Ok((provider, model))
 }
 

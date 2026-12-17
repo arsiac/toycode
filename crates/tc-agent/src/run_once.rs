@@ -213,6 +213,10 @@ pub(crate) async fn run_once(params: RunOnceParams<'_>) -> Result<(), Box<dyn Er
             options: AgentOptions {
                 max_turns,
                 max_truncation_retries: 2,
+                session_id: manager
+                    .current_path()
+                    .and_then(|path| path.file_stem())
+                    .map(|stem| stem.to_string_lossy().into_owned()),
             },
         },
         extensions,

@@ -18,6 +18,7 @@ use crate::{
     ToolSpec,
 };
 
+mod cache;
 mod request;
 mod sse;
 

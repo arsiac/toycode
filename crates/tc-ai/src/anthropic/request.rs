@@ -7,6 +7,8 @@ use tracing::{debug, warn};
 
 use crate::{ContentBlock, LlmMessage, Model, RequestOptions, Role, ToolSpec};
 
+use super::cache::cache_control;
+
 /// 收集单条消息里的全部文本块。
 fn texts(message: &LlmMessage) -> Vec<&str> {
     message
@@ -148,26 +150,49 @@ pub(super) fn build_request(inputs: &RequestInputs<'_>) -> Value {
     }
     flush_user(&mut pending_user, &mut messages_json);
 
+    let retention = options.cache_retention;
+    let supports_long = model.cache.supports_long_cache_retention;
+    let cache = cache_control(retention, supports_long);
+    if let Some(cache) = &cache {
+        mark_last_user_block(&mut messages_json, cache);
+    }
+
     let mut body = json!({
         "model": model.id,
         "stream": true,
         "max_tokens": max_tokens,
     });
     if !system_parts.is_empty() {
-        body["system"] = json!(system_parts.join("\n"));
+        if let Some(cache) = &cache {
+            // system 以数组形式发送才能挂 cache_control。
+            body["system"] = json!([{
+                "type": "text",
+                "text": system_parts.join("\n"),
+                "cache_control": cache,
+            }]);
+        } else {
+            body["system"] = json!(system_parts.join("\n"));
+        }
     }
     body["messages"] = json!(messages_json);
     if !tools.is_empty() {
-        body["tools"] = json!(
-            tools
-                .iter()
-                .map(|tool| json!({
+        let mut tool_array: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
                     "name": tool.name,
                     "description": tool.description,
                     "input_schema": tool.parameters,
-                }))
-                .collect::<Vec<_>>()
-        );
+                })
+            })
+            .collect();
+        // 断点落在最后一项工具上；顺序由 ToolRegistry 的 BTreeMap 保证稳定。
+        if let Some(cache) = &cache
+            && let Some(last) = tool_array.last_mut()
+        {
+            last["cache_control"] = cache.clone();
+        }
+        body["tools"] = json!(tool_array);
     }
 
     let thinking_enabled = model.reasoning && max_tokens > 1024;
@@ -200,6 +225,31 @@ pub(super) fn build_request(inputs: &RequestInputs<'_>) -> Value {
     body
 }
 
+/// 仅当消息列表最后一条是 user 时，给其最后一个可缓存块打断点。
+/// 对齐 pi 的 params[len-1] 检查：最后一条是 assistant（如仅 tool_use）时整条不打。
+fn mark_last_user_block(messages_json: &mut [Value], cache: &Value) {
+    let Some(last) = messages_json.last_mut() else {
+        return;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return;
+    }
+    let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(block) = content.last_mut() else {
+        return;
+    };
+    // Anthropic 只对 text/image/tool_result 块写缓存。
+    if block
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "text" | "image" | "tool_result"))
+    {
+        block["cache_control"] = cache.clone();
+    }
+}
+
 /// 把工具调用参数规范化为 JSON 对象；无法解析时回退空对象。
 fn tool_input(arguments: &Value, model: &str) -> Value {
     match arguments {
@@ -230,6 +280,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::CacheRetention;
 
     fn default_options() -> RequestOptions {
         RequestOptions::default()
@@ -531,5 +582,235 @@ mod tests {
         });
         let temperature = body["temperature"].as_f64().unwrap();
         assert!((temperature - 0.7).abs() < 1e-6);
+    }
+
+    fn tool_spec() -> ToolSpec {
+        ToolSpec {
+            name: "read".into(),
+            description: "read a file".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }
+    }
+
+    fn short_options() -> RequestOptions {
+        RequestOptions {
+            cache_retention: CacheRetention::Short,
+            ..RequestOptions::default()
+        }
+    }
+
+    #[test]
+    fn retention_none_emits_no_cache_control() {
+        let model = Model::with_options("claude-sonnet", "anthropic", 128000, false, None);
+        let messages = vec![
+            LlmMessage::system("be nice"),
+            LlmMessage::system("stay terse"),
+            LlmMessage::user("hello"),
+        ];
+        let tools = vec![tool_spec()];
+        let body = build_request(&RequestInputs {
+            model: &model,
+            messages: &messages,
+            tools: &tools,
+            options: &RequestOptions::default(),
+        });
+        // None 档位与关闭缓存前的请求体逐字节一致。
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-sonnet",
+                "stream": true,
+                "max_tokens": 16384,
+                "system": "be nice\nstay terse",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hello"}]}
+                ],
+                "tools": [
+                    {
+                        "name": "read",
+                        "description": "read a file",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+                    }
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn short_retention_marks_system_last_tool_and_last_user_block() {
+        let model = Model::with_options("claude-sonnet", "anthropic", 128000, false, None);
+        let messages = vec![
+            LlmMessage::system("be nice"),
+            LlmMessage::system("stay terse"),
+            LlmMessage::user("hello"),
+        ];
+        let tools = vec![tool_spec()];
+        let body = build_request(&RequestInputs {
+            model: &model,
+            messages: &messages,
+            tools: &tools,
+            options: &short_options(),
+        });
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-sonnet",
+                "stream": true,
+                "max_tokens": 16384,
+                "system": [{
+                    "type": "text",
+                    "text": "be nice\nstay terse",
+                    "cache_control": {"type": "ephemeral"}
+                }],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "text",
+                            "text": "hello",
+                            "cache_control": {"type": "ephemeral"}
+                        }]
+                    }
+                ],
+                "tools": [
+                    {
+                        "name": "read",
+                        "description": "read a file",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                        "cache_control": {"type": "ephemeral"}
+                    }
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn long_retention_adds_ttl_only_when_supported() {
+        let mut supported = Model::with_options("claude-sonnet", "anthropic", 128000, false, None);
+        supported.cache.cache_retention = CacheRetention::Long;
+        supported.cache.supports_long_cache_retention = true;
+        let options = RequestOptions {
+            cache_retention: CacheRetention::Long,
+            ..RequestOptions::default()
+        };
+        let messages = vec![LlmMessage::system("be nice"), LlmMessage::user("hello")];
+        let body = build_request(&RequestInputs {
+            model: &supported,
+            messages: &messages,
+            tools: &[tool_spec()],
+            options: &options,
+        });
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let mut unsupported = Model::with_options("haiku", "anthropic", 128000, false, None);
+        unsupported.cache.cache_retention = CacheRetention::Long;
+        unsupported.cache.supports_long_cache_retention = false;
+        let body = build_request(&RequestInputs {
+            model: &unsupported,
+            messages: &messages,
+            tools: &[tool_spec()],
+            options: &options,
+        });
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn assistant_last_message_gets_no_breakpoint() {
+        let model = Model::with_options("claude-sonnet", "anthropic", 128000, false, None);
+        // 最后一条是 assistant（仅 tool_use）：整条 messages 不打断点。
+        let messages = vec![
+            LlmMessage::system("be nice"),
+            LlmMessage::user("hello"),
+            LlmMessage {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "tu_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a.rs"}),
+                }],
+                tool_call_id: None,
+            },
+        ];
+        let body = build_request(&RequestInputs {
+            model: &model,
+            messages: &messages,
+            tools: &[tool_spec()],
+            options: &short_options(),
+        });
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "read",
+                        "input": {"path": "a.rs"}
+                    }]
+                }
+            ])
+        );
+        // system 与 tools 断点仍在。
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn empty_last_user_content_gets_no_breakpoint() {
+        let mut messages_json = vec![json!({"role": "user", "content": []})];
+        mark_last_user_block(&mut messages_json, &json!({"type": "ephemeral"}));
+        assert_eq!(messages_json[0], json!({"role": "user", "content": []}));
+    }
+
+    #[test]
+    fn tool_result_and_image_last_blocks_get_breakpoints() {
+        // tool_result 与 image 末块同样可缓存（Anthropic 三类可缓存块）。
+        for last_type in ["tool_result", "image"] {
+            let mut messages_json = vec![json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "ctx"},
+                    {"type": last_type, "tool_use_id": "tu_1", "content": [{"type": "text", "text": "ok"}]}
+                ]
+            })];
+            mark_last_user_block(&mut messages_json, &json!({"type": "ephemeral"}));
+            let content = &messages_json[0]["content"];
+            assert_eq!(content[0].get("cache_control"), None, "{last_type}");
+            assert_eq!(
+                content[1]["cache_control"],
+                json!({"type": "ephemeral"}),
+                "{last_type}"
+            );
+        }
     }
 }

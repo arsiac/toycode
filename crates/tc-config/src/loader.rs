@@ -17,6 +17,62 @@ use super::{
     PARAMS_FILE, Profile, ProviderEntry, SessionConfig, ToolsConfig,
 };
 
+/// 解析缓存保留档位；非法值 warn 后回退 short，不让缓存配置打挂启动。
+fn parse_cache_retention(raw: Option<&str>) -> tc_ai::CacheRetention {
+    match raw {
+        Some("short") | None => tc_ai::CacheRetention::Short,
+        Some("long") => tc_ai::CacheRetention::Long,
+        Some("none") => tc_ai::CacheRetention::None,
+        Some(value) => {
+            warn!(value, "invalid cache_retention; falling back to short");
+            tc_ai::CacheRetention::Short
+        }
+    }
+}
+
+/// 解析 prompt_cache_key 发送模式；非法值 warn 后回退 auto。
+fn parse_prompt_cache_key_mode(raw: Option<&str>) -> tc_ai::PromptCacheKeyMode {
+    match raw {
+        Some("auto") | None => tc_ai::PromptCacheKeyMode::Auto,
+        Some("enabled") => tc_ai::PromptCacheKeyMode::Enabled,
+        Some("disabled") => tc_ai::PromptCacheKeyMode::Disabled,
+        Some(value) => {
+            warn!(value, "invalid prompt_cache_key_mode; falling back to auto");
+            tc_ai::PromptCacheKeyMode::Auto
+        }
+    }
+}
+
+/// 解析亲和头开关；非法值 warn 后回退 auto。
+fn parse_session_affinity(raw: Option<&str>) -> tc_ai::SessionAffinity {
+    match raw {
+        Some("auto") | None => tc_ai::SessionAffinity::Auto,
+        Some("enabled") => tc_ai::SessionAffinity::Enabled,
+        Some("disabled") => tc_ai::SessionAffinity::Disabled,
+        Some(value) => {
+            warn!(value, "invalid session_affinity; falling back to auto");
+            tc_ai::SessionAffinity::Auto
+        }
+    }
+}
+
+/// 解析亲和头格式；非法值 warn 后回退 auto。
+fn parse_session_affinity_format(raw: Option<&str>) -> tc_ai::SessionAffinityFormat {
+    match raw {
+        Some("auto") | None => tc_ai::SessionAffinityFormat::Auto,
+        Some("openai") => tc_ai::SessionAffinityFormat::OpenAi,
+        Some("openai-nosession") => tc_ai::SessionAffinityFormat::OpenAiNoSession,
+        Some("openrouter") => tc_ai::SessionAffinityFormat::OpenRouter,
+        Some(value) => {
+            warn!(
+                value,
+                "invalid session_affinity_format; falling back to auto"
+            );
+            tc_ai::SessionAffinityFormat::Auto
+        }
+    }
+}
+
 /// 在候选目录中查找并加载第一份存在的配置；没有配置时生成默认配置。
 pub fn load(profile: Profile, env: &super::Env) -> Result<Config, ConfigError> {
     let dirs = config_dirs(profile, env);
@@ -166,6 +222,22 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
                 reasoning_effort: model
                     .reasoning_effort
                     .or_else(|| defaults.reasoning_effort.clone()),
+                cache: tc_ai::CacheConfig {
+                    cache_retention: parse_cache_retention(model.cache_retention.as_deref()),
+                    supports_long_cache_retention: model
+                        .supports_long_cache_retention
+                        .unwrap_or(false),
+                    prompt_cache_key_mode: parse_prompt_cache_key_mode(
+                        model.prompt_cache_key_mode.as_deref(),
+                    ),
+                    session_affinity: parse_session_affinity(model.session_affinity.as_deref()),
+                    session_affinity_format: parse_session_affinity_format(
+                        model.session_affinity_format.as_deref(),
+                    ),
+                    supports_explicit_prompt_cache_mode: model
+                        .supports_explicit_prompt_cache_mode
+                        .unwrap_or(false),
+                },
             });
         }
         let max_retries = entry.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
@@ -484,6 +556,18 @@ struct RawModel {
     max_tokens: Option<u32>,
     reasoning: Option<bool>,
     reasoning_effort: Option<String>,
+    /// 缓存保留档位；非法值 warn 后回退 short。
+    cache_retention: Option<String>,
+    /// 是否支持长保留。
+    supports_long_cache_retention: Option<bool>,
+    /// prompt_cache_key 发送模式；非法值 warn 后回退 auto。
+    prompt_cache_key_mode: Option<String>,
+    /// 亲和头开关；非法值 warn 后回退 auto。
+    session_affinity: Option<String>,
+    /// 亲和头格式；非法值 warn 后回退 auto。
+    session_affinity_format: Option<String>,
+    /// 是否接受 prompt_cache_options（Responses 显式缓存模式）。
+    supports_explicit_prompt_cache_mode: Option<bool>,
 }
 
 #[cfg(test)]
@@ -551,6 +635,72 @@ mod tests {
         fs::write(dir.join(CONFIG_FILE), disabled).unwrap();
         let config = load(Profile::Dev, &dev_env(&root)).unwrap();
         assert_eq!(config.providers["p"].max_retries, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_fields_parse_valid_values_and_fall_back_on_invalid() {
+        let root = temp_dir("cache-fields");
+        let dir = root.join(".dev/config");
+        fs::create_dir_all(&dir).unwrap();
+        let config = r#"
+[provider.p]
+name = "p"
+base_url = "http://x"
+api_key_env = "K"
+
+[[provider.p.models]]
+id = "valid"
+cache_retention = "long"
+supports_long_cache_retention = true
+prompt_cache_key_mode = "enabled"
+session_affinity = "enabled"
+session_affinity_format = "openai-nosession"
+supports_explicit_prompt_cache_mode = true
+
+[[provider.p.models]]
+id = "invalid"
+cache_retention = "bogus"
+supports_long_cache_retention = true
+prompt_cache_key_mode = "bogus"
+session_affinity = "bogus"
+session_affinity_format = "bogus"
+supports_explicit_prompt_cache_mode = true
+"#;
+        fs::write(dir.join(CONFIG_FILE), config).unwrap();
+        let config = load(Profile::Dev, &dev_env(&root)).unwrap();
+        let models = &config.providers["p"].models;
+        let valid = &models[0];
+        assert_eq!(valid.cache.cache_retention, tc_ai::CacheRetention::Long);
+        assert!(valid.cache.supports_long_cache_retention);
+        assert_eq!(
+            valid.cache.prompt_cache_key_mode,
+            tc_ai::PromptCacheKeyMode::Enabled
+        );
+        assert_eq!(
+            valid.cache.session_affinity,
+            tc_ai::SessionAffinity::Enabled
+        );
+        assert_eq!(
+            valid.cache.session_affinity_format,
+            tc_ai::SessionAffinityFormat::OpenAiNoSession
+        );
+        assert!(valid.cache.supports_explicit_prompt_cache_mode);
+
+        // 非法值 warn 后回退默认，不打挂启动。
+        let invalid = &models[1];
+        assert_eq!(invalid.cache.cache_retention, tc_ai::CacheRetention::Short);
+        assert!(invalid.cache.supports_long_cache_retention);
+        assert_eq!(
+            invalid.cache.prompt_cache_key_mode,
+            tc_ai::PromptCacheKeyMode::Auto
+        );
+        assert_eq!(invalid.cache.session_affinity, tc_ai::SessionAffinity::Auto);
+        assert_eq!(
+            invalid.cache.session_affinity_format,
+            tc_ai::SessionAffinityFormat::Auto
+        );
+        assert!(invalid.cache.supports_explicit_prompt_cache_mode);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1302,6 +1452,14 @@ model = "m2"
             max_tokens: 16384,
             reasoning: true,
             reasoning_effort: Some("low".to_owned()),
+            cache: tc_ai::CacheConfig {
+                cache_retention: tc_ai::CacheRetention::Short,
+                supports_long_cache_retention: false,
+                prompt_cache_key_mode: tc_ai::PromptCacheKeyMode::Auto,
+                session_affinity: tc_ai::SessionAffinity::Auto,
+                session_affinity_format: tc_ai::SessionAffinityFormat::Auto,
+                supports_explicit_prompt_cache_mode: false,
+            },
         };
         let cmd = ModelOverride {
             provider: "p".to_owned(),
@@ -1331,6 +1489,14 @@ model = "m2"
             max_tokens: 16384,
             reasoning: true,
             reasoning_effort: Some("low".to_owned()),
+            cache: tc_ai::CacheConfig {
+                cache_retention: tc_ai::CacheRetention::Short,
+                supports_long_cache_retention: false,
+                prompt_cache_key_mode: tc_ai::PromptCacheKeyMode::Auto,
+                session_affinity: tc_ai::SessionAffinity::Auto,
+                session_affinity_format: tc_ai::SessionAffinityFormat::Auto,
+                supports_explicit_prompt_cache_mode: false,
+            },
         }
     }
 }

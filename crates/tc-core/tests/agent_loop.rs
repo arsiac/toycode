@@ -522,6 +522,7 @@ async fn truncation_blocks_tool_execution() {
     let options = AgentOptions {
         max_turns: 10,
         max_truncation_retries: 0,
+        session_id: None,
     };
 
     run_agent(RunAgentParams {
@@ -1161,6 +1162,7 @@ async fn max_turns_emits_turn_limit_reached_and_stops() {
             options: AgentOptions {
                 max_turns: 3,
                 max_truncation_retries: 2,
+                session_id: None,
             },
         },
         tools: echo_registry(),
@@ -1203,6 +1205,7 @@ async fn zero_max_turns_never_stops_on_turn_limit() {
             options: AgentOptions {
                 max_turns: 0,
                 max_truncation_retries: 2,
+                session_id: None,
             },
         },
         tools: echo_registry(),
@@ -1243,6 +1246,7 @@ async fn follow_up_message_survives_turn_limit_boundary() {
             options: AgentOptions {
                 max_turns: 1,
                 max_truncation_retries: 2,
+                session_id: None,
             },
         },
         tools: echo_registry(),

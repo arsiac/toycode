@@ -414,6 +414,15 @@ fn discovered_choice(
         reasoning_effort: item
             .reasoning_effort
             .or_else(|| defaults.reasoning_effort.clone()),
+        // 动态发现的模型默认走服务商短档缓存，不声明长保留能力。
+        cache: tc_ai::CacheConfig {
+            cache_retention: tc_ai::CacheRetention::Short,
+            supports_long_cache_retention: false,
+            prompt_cache_key_mode: tc_ai::PromptCacheKeyMode::Auto,
+            session_affinity: tc_ai::SessionAffinity::Auto,
+            session_affinity_format: tc_ai::SessionAffinityFormat::Auto,
+            supports_explicit_prompt_cache_mode: false,
+        },
     };
     tc_config::ModelChoice {
         provider: id.to_owned(),

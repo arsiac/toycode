@@ -1,4 +1,8 @@
 //! 提供商配置：从 XDG 或开发目录读取 TOML 配置，并解析 API Key。
+//!
+//! 对 `tc-ai` 的依赖仅为了共享协议枚举（`CacheRetention` / `CacheConfig` 等）：
+//! 配置层与请求层必须对同一组档位/开关字面量达成一致，复制枚举会引入漂移。
+//! 这不是「配置依赖网络层」；长远若枚举增多可下沉到独立协议 crate。
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -52,6 +56,26 @@ hard_reserve_tokens = 2048
 #
 # [[provider.myapi.models]]
 # id = "gpt-4o-mini"
+# context_window = 128000
+# reasoning = true
+# reasoning_effort = ""
+# 提示词缓存保留档位：short（默认，服务商默认档）/ long（1h 或 24h，需 supports_long_cache_retention）
+# / none（完全关闭缓存写入）。升级后默认 short，即开始写缓存；网关不支持 cache_control 时配 none。
+# cache_retention = "short"
+# 是否支持长保留；long 档位实际生效的前提。
+# supports_long_cache_retention = false
+# prompt_cache_key 发送模式：auto（completions 仅官方端点或 long+支持长保留才发；
+# responses 无 host 白名单，auto 也发）/ enabled（总是发）/ disabled（只不发 key，
+# 不影响保留字段）。完全关闭缓存用 cache_retention = "none"。
+# prompt_cache_key_mode = "auto"
+# 亲和头开关：auto（completions 仅 OpenRouter 发头；responses 有 session id 即发）
+# / enabled（任意端点都发）/ disabled。
+# session_affinity = "auto"
+# 亲和头格式：auto / openai / openai-nosession（不认 session_id 的网关）/ openrouter。
+# session_affinity_format = "auto"
+# 是否接受 prompt_cache_options（Responses 显式缓存模式）；显式配置的模型按需声明。
+# supports_explicit_prompt_cache_mode = false
+# 注意：动态发现的模型不声明长保留能力，配 long 需在 models 里显式列出并声明上述字段。
 "#;
 
 /// 默认日志级别。
@@ -131,6 +155,8 @@ pub struct ModelEntry {
     pub reasoning: bool,
     /// 思考等级，发送到 OpenAI 兼容端点的 reasoning_effort。
     pub reasoning_effort: Option<String>,
+    /// 提示词缓存配置（档位、能力与发送模式）。
+    pub cache: tc_ai::CacheConfig,
 }
 
 /// 覆盖来源：决定优先级与弹窗标签，Params 高于 Config。

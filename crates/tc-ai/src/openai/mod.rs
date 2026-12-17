@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_stream::try_stream;
 use futures::StreamExt;
+use reqwest::header::HeaderMap;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -16,16 +17,21 @@ use crate::retry::{
 };
 
 use crate::{
-    DiscoveredModel, Error, EventStream, LlmMessage, Model, Provider, RequestOptions, Result,
-    ToolSpec,
+    CacheRetention, DiscoveredModel, Error, EventStream, LlmMessage, Model, Provider,
+    RequestOptions, Result, ToolSpec,
 };
 
+mod prompt_cache;
 mod request;
 mod responses;
 mod sse;
 
 pub use sse::parse_sse;
 
+use prompt_cache::{
+    completions_affinity_headers, inject_completions_prompt_cache, inject_responses_prompt_cache,
+    is_official_openai_host, responses_affinity_headers,
+};
 use request::{TokenField, build_request};
 use responses::{build_responses_request, parse_responses_sse};
 
@@ -95,6 +101,7 @@ struct RetryRequest<'a> {
     model: &'a str,
     max_retries: u32,
     cancel: &'a CancellationToken,
+    headers: &'a HeaderMap,
 }
 
 /// 是否为 max_tokens 字段回退场景（复用已有启发式判断）。
@@ -112,11 +119,13 @@ async fn send_request(
     timeout: Duration,
     body: &Value,
     model: &str,
+    headers: &HeaderMap,
 ) -> std::result::Result<reqwest::Response, RetryableError> {
     debug!(model = %model, url = %url, "stream request");
     let response = client
         .post(url)
         .bearer_auth(api_key)
+        .headers(headers.clone())
         .json(body)
         .timeout(timeout)
         .send()
@@ -161,6 +170,7 @@ async fn send_with_retry(params: RetryRequest<'_>) -> Result<reqwest::Response> 
         model,
         max_retries,
         cancel,
+        headers,
     } = params;
     let mut body = primary;
     let mut fell_back = false;
@@ -169,7 +179,8 @@ async fn send_with_retry(params: RetryRequest<'_>) -> Result<reqwest::Response> 
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let failure = match send_request(client, url, api_key, timeout, body, model).await {
+        let failure = match send_request(client, url, api_key, timeout, body, model, headers).await
+        {
             Ok(response) => return Ok(response),
             Err(failure) => failure,
         };
@@ -417,8 +428,13 @@ impl Provider for OpenAiProvider {
         let request_model = model_label.clone();
         let request_url = url.clone();
 
-        // 两种协议请求体不同；仅 completions 需要 max_tokens 回退体。
-        let (body, fallback_body) = match protocol {
+        // 缓存字段后置注入：build_request 保持纯函数；completions 的 primary/fallback 双 body
+        // 都注入，否则回退重发会丢 prompt_cache_key（第一轮命中、回退后不命中）。
+        // base_url 一次解析出 host，供官方端点判定与亲和格式解析复用。
+        let host = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let (mut body, mut fallback_body) = match protocol {
             OpenAiProtocol::Completions => (
                 build_request(model, messages, tools, options, TokenField::Completion),
                 Some(build_request(
@@ -434,6 +450,40 @@ impl Provider for OpenAiProvider {
                 None,
             ),
         };
+        match protocol {
+            OpenAiProtocol::Completions => {
+                let host_is_official = is_official_openai_host(host.as_deref());
+                inject_completions_prompt_cache(&mut body, model, options, host_is_official);
+                if let Some(fallback) = fallback_body.as_mut() {
+                    inject_completions_prompt_cache(fallback, model, options, host_is_official);
+                }
+            }
+            OpenAiProtocol::Responses => {
+                inject_responses_prompt_cache(&mut body, model, options);
+            }
+        }
+        // None 档位不发亲和键，与 pi 的 cacheSessionId 一致。
+        let cache_session_id = if options.cache_retention == CacheRetention::None {
+            None
+        } else {
+            options.session_id.as_deref()
+        };
+        let headers = match protocol {
+            OpenAiProtocol::Completions => completions_affinity_headers(
+                host.as_deref(),
+                cache_session_id,
+                model.cache.session_affinity,
+                model.cache.session_affinity_format,
+            ),
+            OpenAiProtocol::Responses => responses_affinity_headers(
+                host.as_deref(),
+                cache_session_id,
+                model.cache.session_affinity,
+                model.cache.session_affinity_format,
+            ),
+        };
+        // 不发头时为空表；每次重试复用同一份 headers，不在重试循环内重建。
+        let headers = headers.unwrap_or_default();
 
         // CancellationToken 非 Copy：克隆一份给连接阶段，原 token 留给 parse_sse。
         let retry_cancel = cancel.clone();
@@ -453,6 +503,7 @@ impl Provider for OpenAiProvider {
                 model: &request_model,
                 max_retries,
                 cancel: &retry_cancel,
+                headers: &headers,
             })
             .await
         };
@@ -483,6 +534,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::{PromptCacheKeyMode, SessionAffinity, SessionAffinityFormat};
 
     #[test]
     fn discovered_models_parse_vendor_extensions() {
@@ -899,6 +951,421 @@ data: [DONE]
     fn clone_preserves_max_retries() {
         let provider = OpenAiProvider::new("http://x", "key").with_max_retries(7);
         assert_eq!(provider.clone().max_retries(), 7);
+    }
+
+    fn cache_options(session_id: Option<&str>, retention: CacheRetention) -> RequestOptions {
+        RequestOptions {
+            session_id: session_id.map(str::to_owned),
+            cache_retention: retention,
+            ..RequestOptions::default()
+        }
+    }
+
+    fn enabled_model() -> Model {
+        let mut model = Model::new("m", "openai");
+        model.cache.prompt_cache_key_mode = PromptCacheKeyMode::Enabled;
+        model
+    }
+
+    async fn single_reply_server() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let read = socket.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..read]).into_owned();
+            let chunk = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}
+
+data: [DONE]
+
+"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                chunk.len(),
+                chunk
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            text
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn completions_injects_prompt_cache_key_by_mode_and_session_id() {
+        // enabled 绕过 host 白名单：localhost 也发 key。
+        let (url, server) = single_reply_server().await;
+        let provider = OpenAiProvider::new(url, "key");
+        let model = enabled_model();
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(
+            seen.contains("\"prompt_cache_key\":\"session-1\""),
+            "{seen}"
+        );
+
+        // auto + localhost（非官方）+ short：不发。
+        let (url, server) = single_reply_server().await;
+        let provider = OpenAiProvider::new(url, "key");
+        let model = Model::new("m", "openai");
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(!seen.contains("prompt_cache_key"), "{seen}");
+
+        // enabled 但无 session id / disabled / none 档位：都不发。
+        for options in [
+            cache_options(None, CacheRetention::Short),
+            cache_options(Some("session-1"), CacheRetention::None),
+        ] {
+            let (url, server) = single_reply_server().await;
+            let provider = OpenAiProvider::new(url, "key");
+            let _ = provider
+                .stream(
+                    &enabled_model(),
+                    &[LlmMessage::user("hi")],
+                    &[],
+                    &options,
+                    CancellationToken::new(),
+                )
+                .collect::<Vec<_>>()
+                .await;
+            let seen = server.await.unwrap();
+            assert!(!seen.contains("prompt_cache_key"), "{seen}");
+        }
+        let (url, server) = single_reply_server().await;
+        let mut model = enabled_model();
+        model.cache.prompt_cache_key_mode = PromptCacheKeyMode::Disabled;
+        let provider = OpenAiProvider::new(url, "key");
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(!seen.contains("prompt_cache_key"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn completions_long_retention_field_requires_supports_long() {
+        // long + supports_long：发 24h。
+        let (url, server) = single_reply_server().await;
+        let mut model = enabled_model();
+        model.cache.supports_long_cache_retention = true;
+        let provider = OpenAiProvider::new(url, "key");
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Long),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(
+            seen.contains("\"prompt_cache_retention\":\"24h\""),
+            "{seen}"
+        );
+
+        // long 但不支持：字段不发。
+        let (url, server) = single_reply_server().await;
+        let provider = OpenAiProvider::new(url, "key");
+        let _ = provider
+            .stream(
+                &enabled_model(),
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Long),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(!seen.contains("prompt_cache_retention"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn fallback_bodies_both_carry_prompt_cache_key() {
+        // 400 → fallback 成功：两份 body 都必须含 key，否则回退后缓存断链。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 8192];
+                let read = socket.read(&mut request).await.unwrap();
+                seen.push(String::from_utf8_lossy(&request[..read]).into_owned());
+                if seen.len() == 1 {
+                    let error = r#"{"error":{"message":"Unrecognized request argument supplied: max_completion_tokens"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        error.len(),
+                        error
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else {
+                    let chunk = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}
+
+data: [DONE]
+
+"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        chunk.len(),
+                        chunk
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+            seen
+        });
+        let provider = OpenAiProvider::new(format!("http://{addr}/v1"), "key");
+        let events: Vec<_> = provider
+            .stream(
+                &enabled_model(),
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .filter_map(|event| async move { event.ok() })
+            .collect()
+            .await;
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].contains("\"prompt_cache_key\":\"session-1\""),
+            "{seen:?}"
+        );
+        assert!(
+            seen[1].contains("\"prompt_cache_key\":\"session-1\""),
+            "{seen:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, crate::StreamEvent::ContentBlockDelta { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn completions_affinity_headers_follow_format() {
+        // enabled + openai 格式：三头齐全。
+        let (url, server) = single_reply_server().await;
+        let mut model = enabled_model();
+        model.cache.session_affinity = SessionAffinity::Enabled;
+        model.cache.session_affinity_format = SessionAffinityFormat::OpenAi;
+        let provider = OpenAiProvider::new(url, "key");
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(seen.contains("session_id: session-1"), "{seen}");
+        assert!(seen.contains("x-client-request-id: session-1"), "{seen}");
+        assert!(seen.contains("x-session-affinity: session-1"), "{seen}");
+
+        // enabled + openai-nosession：只发后两头。
+        let (url, server) = single_reply_server().await;
+        let mut model = enabled_model();
+        model.cache.session_affinity = SessionAffinity::Enabled;
+        model.cache.session_affinity_format = SessionAffinityFormat::OpenAiNoSession;
+        let provider = OpenAiProvider::new(url, "key");
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(!seen.contains("session_id:"), "{seen}");
+        assert!(seen.contains("x-client-request-id: session-1"), "{seen}");
+        assert!(seen.contains("x-session-affinity: session-1"), "{seen}");
+
+        // auto + localhost（非 OpenRouter）：不发头（官方端点靠 prompt_cache_key 字段）。
+        let (url, server) = single_reply_server().await;
+        let provider = OpenAiProvider::new(url, "key");
+        let _ = provider
+            .stream(
+                &enabled_model(),
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(!seen.contains("session_id:"), "{seen}");
+        assert!(!seen.contains("x-session-id:"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn responses_injects_prompt_cache_key_without_whitelist() {
+        // responses 无白名单：auto + localhost + short 也发 key。
+        let (url, server) = single_reply_server().await;
+        let provider = OpenAiProvider::with_timeout_and_protocol(
+            url,
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        let _ = provider
+            .stream(
+                &Model::new("gpt-5", "openai-responses"),
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(
+            seen.contains("\"prompt_cache_key\":\"session-1\""),
+            "{seen}"
+        );
+
+        // none 档位不发 key；long 分支按显式模式分档。
+        let (url, server) = single_reply_server().await;
+        let mut model = Model::new("gpt-5", "openai-responses");
+        model.cache.supports_long_cache_retention = true;
+        model.cache.supports_explicit_prompt_cache_mode = true;
+        let provider = OpenAiProvider::with_timeout_and_protocol(
+            url,
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Long),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(
+            seen.contains("\"prompt_cache_options\":{\"ttl\":\"30m\"}"),
+            "{seen}"
+        );
+        assert!(!seen.contains("prompt_cache_retention"), "{seen}");
+
+        // 旧模型（无显式模式）：long 走 24h 字段。
+        let (url, server) = single_reply_server().await;
+        let mut model = Model::new("gpt-5", "openai-responses");
+        model.cache.supports_long_cache_retention = true;
+        let provider = OpenAiProvider::with_timeout_and_protocol(
+            url,
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Long),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(
+            seen.contains("\"prompt_cache_retention\":\"24h\""),
+            "{seen}"
+        );
+
+        // none + 显式模式：mode explicit 关闭缓存。
+        let (url, server) = single_reply_server().await;
+        let mut model = Model::new("gpt-5", "openai-responses");
+        model.cache.supports_explicit_prompt_cache_mode = true;
+        let provider = OpenAiProvider::with_timeout_and_protocol(
+            url,
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        let _ = provider
+            .stream(
+                &model,
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(None, CacheRetention::None),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(
+            seen.contains("\"prompt_cache_options\":{\"mode\":\"explicit\"}"),
+            "{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_affinity_headers_use_hyphenated_session_id() {
+        let (url, server) = single_reply_server().await;
+        let provider = OpenAiProvider::with_timeout_and_protocol(
+            url,
+            "key",
+            DEFAULT_TIMEOUT_SECS,
+            OpenAiProtocol::Responses,
+        );
+        let _ = provider
+            .stream(
+                &Model::new("gpt-5", "openai-responses"),
+                &[LlmMessage::user("hi")],
+                &[],
+                &cache_options(Some("session-1"), CacheRetention::Short),
+                CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let seen = server.await.unwrap();
+        assert!(seen.contains("session-id: session-1"), "{seen}");
+        assert!(seen.contains("x-client-request-id: session-1"), "{seen}");
+        assert!(!seen.contains("x-session-affinity"), "{seen}");
+        assert!(!seen.contains("session_id:"), "{seen}");
     }
 
     #[tokio::test]

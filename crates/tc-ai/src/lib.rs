@@ -17,5 +17,7 @@ pub use message::{
 };
 pub use openai::{OpenAiProtocol, OpenAiProvider};
 pub use provider::{
-    ContentDelta, DiscoveredModel, EventStream, Model, Provider, RequestOptions, StreamEvent,
+    CacheConfig, CacheRetention, ContentDelta, DiscoveredModel, EventStream, Model,
+    PromptCacheKeyMode, Provider, RequestOptions, SessionAffinity, SessionAffinityFormat,
+    StreamEvent,
 };

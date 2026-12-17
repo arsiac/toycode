@@ -53,6 +53,8 @@ pub struct AgentOptions {
     pub max_turns: usize,
     /// 连续截断重试上限。
     pub max_truncation_retries: usize,
+    /// 会话亲和键，派生 prompt_cache_key 与亲和头；无会话文件时为 None。
+    pub session_id: Option<String>,
 }
 
 impl Default for AgentOptions {
@@ -60,6 +62,7 @@ impl Default for AgentOptions {
         Self {
             max_turns: 200,
             max_truncation_retries: 2,
+            session_id: None,
         }
     }
 }
@@ -480,7 +483,12 @@ pub async fn run_agent_with_extensions(
                 .collect(),
             None => extensions.tools().specs(),
         };
-        let request_options = RequestOptions::default();
+        // 亲和键与缓存档位随会话传递；None 档位保持既有调用方行为不变。
+        let request_options = RequestOptions {
+            session_id: options.session_id.clone(),
+            cache_retention: model.cache.cache_retention,
+            ..Default::default()
+        };
         let mut stream = Box::pin(provider.stream(
             model,
             &llm_messages,

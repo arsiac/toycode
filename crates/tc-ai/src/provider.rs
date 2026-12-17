@@ -9,6 +9,81 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ContentBlock, LlmMessage, Result, Role, StopReason, ToolSpec, Usage};
 
+/// 提示词缓存保留档位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheRetention {
+    /// 不写入缓存；除 Responses 显式缓存模式的 `mode:"explicit"` 外不发缓存字段。
+    #[default]
+    None,
+    /// 服务商默认档位（Anthropic 5 分钟、OpenAI 默认）。
+    Short,
+    /// 长保留（Anthropic 1 小时、OpenAI 24h/30m）。
+    Long,
+}
+
+/// prompt_cache_key 发送模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheKeyMode {
+    /// 仅官方端点或「long + 支持长保留」发送。
+    #[default]
+    Auto,
+    /// 总是发送。
+    Enabled,
+    /// 从不发送。
+    Disabled,
+}
+
+/// 亲和头开关；auto 需表达「OpenRouter 自动开、其余自动关」，故为三态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinity {
+    /// OpenRouter 发头，其余不发。
+    #[default]
+    Auto,
+    /// 任意端点都发头。
+    Enabled,
+    /// 不发头。
+    Disabled,
+}
+
+/// 亲和头格式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinityFormat {
+    /// 按 host 检测：openrouter.ai → openrouter，其余 → openai。
+    #[default]
+    Auto,
+    /// session_id + x-client-request-id + x-session-affinity。
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// x-client-request-id + x-session-affinity；不认 session_id 的端点。
+    #[serde(rename = "openai-nosession")]
+    OpenAiNoSession,
+    /// 仅 x-session-id。
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+/// 提示词缓存相关配置：保留档位、能力开关与发送模式。
+/// 抽成子结构后，`Model` / `ModelEntry` 各持一个字段，复制与默认值集中管理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CacheConfig {
+    /// 缓存保留档位。
+    pub cache_retention: CacheRetention,
+    /// 是否支持长保留（Anthropic 1h / OpenAI 24h）。
+    pub supports_long_cache_retention: bool,
+    /// prompt_cache_key 发送模式。
+    pub prompt_cache_key_mode: PromptCacheKeyMode,
+    /// 亲和头开关。
+    pub session_affinity: SessionAffinity,
+    /// 亲和头格式。
+    pub session_affinity_format: SessionAffinityFormat,
+    /// 是否接受 prompt_cache_options（Responses 显式缓存模式）。
+    pub supports_explicit_prompt_cache_mode: bool,
+}
+
 /// 模型标识与上下文参数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
@@ -24,6 +99,8 @@ pub struct Model {
     pub reasoning: bool,
     /// 思考等级，对应 OpenAI 兼容端点的 reasoning_effort。
     pub reasoning_effort: Option<String>,
+    /// 提示词缓存配置（档位、能力与发送模式）。
+    pub cache: CacheConfig,
 }
 
 impl Model {
@@ -36,6 +113,11 @@ impl Model {
             max_output_tokens: 16_384,
             reasoning: true,
             reasoning_effort: None,
+            // Model 默认服务商短档；None 是 RequestOptions 的默认，不等价。
+            cache: CacheConfig {
+                cache_retention: CacheRetention::Short,
+                ..Default::default()
+            },
         }
     }
 
@@ -54,6 +136,10 @@ impl Model {
             max_output_tokens: 16_384,
             reasoning,
             reasoning_effort,
+            cache: CacheConfig {
+                cache_retention: CacheRetention::Short,
+                ..Default::default()
+            },
         }
     }
 }
@@ -84,6 +170,11 @@ pub struct RequestOptions {
     pub temperature: Option<f32>,
     /// 附加元数据。
     pub metadata: Option<Value>,
+    /// 会话亲和键，派生 prompt_cache_key 与亲和头。
+    pub session_id: Option<String>,
+    /// 缓存保留档位。优先于 `Model.cache_retention`（后者只是配置来源），
+    /// 请求级覆盖；None 档位保持既有调用方行为不变。
+    pub cache_retention: CacheRetention,
 }
 
 /// 内容块的增量。文本/推理用 block 索引关联，工具调用额外带 index/id/name。

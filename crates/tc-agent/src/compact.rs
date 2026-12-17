@@ -1,7 +1,9 @@
 //! 压缩：用 Provider 生成交接摘要，供上下文投影替换旧消息段。
 
 use futures::StreamExt;
-use tc_ai::{ContentDelta, Error, LlmMessage, Model, Provider, RequestOptions, StreamEvent};
+use tc_ai::{
+    CacheRetention, ContentDelta, Error, LlmMessage, Model, Provider, RequestOptions, StreamEvent,
+};
 use tc_core::{AgentMessage, convert_to_llm};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -70,7 +72,12 @@ pub async fn compact(
     ];
     llm_messages.extend(convert_to_llm(messages));
 
-    let request_options = RequestOptions::default();
+    // 压缩前缀每轮内容不同且一次性使用，写缓存是纯浪费，还可能挤占真实会话条目。
+    let request_options = RequestOptions {
+        cache_retention: CacheRetention::None,
+        session_id: None,
+        ..Default::default()
+    };
     let mut stream =
         Box::pin(provider.stream(model, &llm_messages, &[], &request_options, cancel.clone()));
     let mut summary = String::new();

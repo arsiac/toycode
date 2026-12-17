@@ -1,6 +1,6 @@
 //! 工具契约与注册表。
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -175,10 +175,11 @@ pub trait AgentTool: Send + Sync {
     }
 }
 
-/// 工具注册表，按名称索引。
+/// 工具注册表，按名称索引；BTreeMap 保证 specs() 跨进程顺序稳定，
+/// 供 Anthropic 工具断点与 OpenAI 前缀缓存复用。
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn AgentTool>>,
+    tools: BTreeMap<String, Arc<dyn AgentTool>>,
 }
 
 impl ToolRegistry {
@@ -255,5 +256,82 @@ impl AgentTool for WrappedTool {
         self.definition
             .execute(id, arguments, cancel, on_update)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// 测试用静态工具：名字即注册键。
+    struct StaticTool {
+        name: String,
+        schema: Value,
+    }
+
+    #[async_trait]
+    impl AgentTool for StaticTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            "test tool"
+        }
+
+        fn parameters(&self) -> &Value {
+            &self.schema
+        }
+
+        async fn execute(
+            &self,
+            _id: &str,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> ToolResult {
+            ToolResult::ok("done")
+        }
+    }
+
+    fn tool(name: &str) -> Arc<dyn AgentTool> {
+        Arc::new(StaticTool {
+            name: name.to_owned(),
+            schema: json!({"type": "object", "properties": {}}),
+        })
+    }
+
+    #[test]
+    fn tool_specs_are_sorted_by_name() {
+        let mut registry = ToolRegistry::new();
+        // 乱序注册，specs() 必须按名称字典序输出且多次调用一致。
+        for name in ["read", "bash", "grep", "edit", "ls"] {
+            registry.register(tool(name));
+        }
+        let first: Vec<String> = registry
+            .specs()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        let mut expected = first.clone();
+        expected.sort();
+        assert_eq!(first, expected);
+        assert_eq!(first, vec!["bash", "edit", "grep", "ls", "read"]);
+
+        let second: Vec<String> = registry
+            .specs()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        assert_eq!(first, second, "specs() order must be stable across calls");
+    }
+
+    #[test]
+    fn register_overwrites_same_name() {
+        let mut registry = ToolRegistry::new();
+        registry.register(tool("read"));
+        registry.register(tool("read"));
+        assert_eq!(registry.specs().len(), 1);
     }
 }
