@@ -45,7 +45,13 @@ where
 
         yield StreamEvent::MessageStart { role: Role::Assistant };
 
-        while let Some(item) = input.next().await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                item = input.next() => item,
+            };
+            let Some(item) = item else { break };
             if state.message_stopped {
                 break;
             }
@@ -898,8 +904,12 @@ mod tests {
     fn cancel_during_read_stops_stream() {
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
-            vec![Ok(sse("ping", "{\"type\":\"ping\"}").into_bytes())];
+        // 含内容块事件的数据：若未被取消，会产生 ContentBlockStart。
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> = vec![Ok(sse(
+            "content_block_start",
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        )
+        .into_bytes())];
         let results = futures::executor::block_on(
             parse_sse(
                 futures::stream::iter(chunks),
@@ -908,11 +918,47 @@ mod tests {
             )
             .collect::<Vec<_>>(),
         );
-        // 首事件 MessageStart 不受取消影响，之后读到取消即终止。
+        // 首事件 MessageStart 不受取消影响；之后取消立即终止并正常收尾，
+        // 不再消费输入数据（不产生 ContentBlockStart）。
         assert!(
             results
                 .iter()
-                .any(|result| matches!(result, Err(Error::Cancelled)))
+                .any(|result| matches!(result, Ok(StreamEvent::MessageStart { .. })))
+        );
+        assert!(
+            results
+                .iter()
+                .any(|result| matches!(result, Ok(StreamEvent::MessageStop)))
+        );
+        assert!(
+            !results
+                .iter()
+                .any(|result| matches!(result, Ok(StreamEvent::ContentBlockStart { .. })))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_pending_stream() {
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        // 永远不产生数据的流：模拟模型思考期 SSE 长时间无字节到达。
+        let input = futures::stream::pending::<std::result::Result<Vec<u8>, std::io::Error>>();
+        let task = tokio::spawn(async move {
+            parse_sse(input, task_cancel, "test/model".to_owned())
+                .collect::<Vec<_>>()
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        cancel.cancel();
+        // cancel 后流应立即结束；若仍阻塞在 input.next() 上则会超时。
+        let results = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel must interrupt pending stream promptly")
+            .expect("parse task panicked");
+        assert!(
+            results
+                .iter()
+                .any(|result| matches!(result, Ok(StreamEvent::MessageStart { .. })))
         );
     }
 }
