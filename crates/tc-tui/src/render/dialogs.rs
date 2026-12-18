@@ -2,41 +2,52 @@
 
 use super::*;
 
-/// 绘制覆盖式参数弹窗，样式与模型选择器一致。
-pub(super) fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState) {
+/// 绘制上下双横线，标题嵌在顶线左侧；返回去掉横线后的内容区。
+fn draw_panel_rules(frame: &mut Frame, area: Rect, title: &str) -> Rect {
+    let rule_style = Style::default().fg(FOCUS_BORDER);
+    let title_width = display_width(title);
+    let rule_width = area.width as usize;
+    let top = if rule_width > title_width + 1 {
+        format!("─{title}{}", "─".repeat(rule_width - title_width - 1))
+    } else {
+        "─".repeat(rule_width)
+    };
+    let rule = Rect {
+        x: area.x,
+        width: area.width,
+        height: 1,
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(top, rule_style))),
+        rule,
+    );
+    let bottom = Rect {
+        y: area.y + area.height - 1,
+        ..rule
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled("─".repeat(rule_width), rule_style))),
+        bottom,
+    );
+    Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    }
+}
+
+/// 在底部输入区绘制参数弹窗，样式与模型选择器一致。
+pub(super) fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState, area: Rect) {
     let Some(selector) = view.tune_selector.as_mut() else {
         return;
     };
-    let area = frame.area();
-    let width = area.width.saturating_sub(6).clamp(28, 72);
-    let height = area
-        .height
-        .saturating_sub(4)
-        .clamp(10, 16)
-        .min(area.height)
-        .max(1);
-    let rect = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
-    frame.render_widget(Clear, rect);
-    let title = format!(" Tune · {} ", selector.model);
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(title)
-            .border_style(Style::default().fg(FOCUS_BORDER)),
-        rect,
-    );
-    let inner = Rect {
-        x: rect.x + 1,
-        y: rect.y + 1,
-        width: rect.width.saturating_sub(2),
-        height: rect.height.saturating_sub(2),
-    };
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    let inner = draw_panel_rules(frame, area, &format!(" Tune · {} ", selector.model));
+    let width = inner.width as usize;
     let lines: Vec<Line> = selector
         .fields
         .iter()
@@ -55,6 +66,7 @@ pub(super) fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState) {
             } else {
                 format!("{marker}{:<18}{:<24}({})", field.label, value, field.source)
             };
+            let text = truncate_display_width(&text, width);
             let style = if active {
                 Style::default().fg(Color::Cyan)
             } else {
@@ -84,39 +96,7 @@ pub(super) fn draw_model_selector(frame: &mut Frame, view: &mut ViewState, area:
         return;
     }
     // 与 pi 一致：上下各一条横线，无左右边框。标题嵌在顶线左侧。
-    let rule_style = Style::default().fg(FOCUS_BORDER);
-    let title = " Select model ";
-    let title_width = display_width(title);
-    let rule_width = area.width as usize;
-    let top = if rule_width > title_width + 1 {
-        format!("─{title}{}", "─".repeat(rule_width - title_width - 1))
-    } else {
-        "─".repeat(rule_width)
-    };
-    let rule = Rect {
-        x: area.x,
-        width: area.width,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(top, rule_style))),
-        rule,
-    );
-    let bottom = Rect {
-        y: area.y + area.height - 1,
-        ..rule
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled("─".repeat(rule_width), rule_style))),
-        bottom,
-    );
-    let inner = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: area.height.saturating_sub(2),
-    };
+    let inner = draw_panel_rules(frame, area, " Select model ");
     let width = inner.width as usize;
     // 状态文案按显示宽度折行，避免超长原因被 Paragraph 截断。
     let status_lines: Vec<String> = if selector.status.is_empty() {

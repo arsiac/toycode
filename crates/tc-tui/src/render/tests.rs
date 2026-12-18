@@ -860,13 +860,17 @@ fn model_selector_uses_picker_style() {
     });
     assert!(has_cursor, "search line should show the input cursor");
     assert!(
-        text.contains("▌"),
-        "selected row should have a persistent highlight"
+        text.contains("> * alpha"),
+        "selected row should have a cursor and check"
     );
     let search_row = (0..buffer.area.height)
         .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == ">"));
-    let first_item_row = (0..buffer.area.height)
-        .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "▌"));
+    let first_item_row = (0..buffer.area.height).find(|&y| {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .contains("alpha")
+    });
     assert!(
         search_row.is_some_and(|search| first_item_row.is_some_and(|item| item == search + 2)),
         "one blank line should separate the search box and the list"
@@ -1004,8 +1008,8 @@ fn tune_hint_renders_at_popup_bottom() {
         .collect();
     assert_eq!(hint_rows.len(), 1, "hint should occupy one row");
     let bottom = (0..buffer.area.height)
-        .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "╰"))
-        .expect("popup bottom border");
+        .find(|&y| (0..buffer.area.width).all(|x| buffer[(x, y)].symbol() == "─"))
+        .expect("panel bottom rule");
     assert_eq!(hint_rows[0], bottom - 1, "hint must sit on last inner row");
 }
 

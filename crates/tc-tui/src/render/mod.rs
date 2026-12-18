@@ -62,21 +62,28 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         })
         .sum::<usize>()
         .min(8);
-    // 模型选择器接管底部输入区：按候选数量估算面板高度，至少保留历史与状态各一行。
-    let selector_height = view.model_selector.as_ref().map_or(0, |selector| {
+    // 模型选择器 / 参数弹窗接管底部输入区：按内容行数估算面板高度，至少保留历史与状态各一行。
+    let panel_height = if let Some(selector) = view.model_selector.as_ref() {
         let visible = selector.filtered.len().min(MAX_MODEL_VISIBLE);
         // 面板：边框 2 + 搜索 1 + 留白 1 + 候选 + 计数 1 + 帮助 1，状态行另占一行与间距。
         let status = if selector.status.is_empty() { 0 } else { 2 };
         ((visible + 7 + status) as u16)
             .min(frame.area().height.saturating_sub(2))
             .max(5)
-    });
-    let selector_open = view.model_selector.is_some();
-    let chunks = if selector_open {
+    } else if let Some(selector) = view.tune_selector.as_ref() {
+        // 面板：上下横线 2 + 字段行 + 帮助 1。
+        ((selector.fields.len() + 3) as u16)
+            .min(frame.area().height.saturating_sub(2))
+            .max(5)
+    } else {
+        0
+    };
+    let panel_open = view.model_selector.is_some() || view.tune_selector.is_some();
+    let chunks = if panel_open {
         Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
-            Constraint::Length(selector_height),
+            Constraint::Length(panel_height),
         ])
         .split(frame.area())
     } else {
@@ -89,7 +96,7 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         ])
         .split(frame.area())
     };
-    let (transcript, status, editor, completion, footer) = if selector_open {
+    let (transcript, status, editor, completion, footer) = if panel_open {
         (
             chunks[0],
             chunks[1],
@@ -191,7 +198,7 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         notice.unwrap_or_else(|| view.status.clone())
     };
     frame.render_widget(Paragraph::new(status_text), status);
-    if !selector_open {
+    if !panel_open {
         frame.render_widget(
             Block::default()
                 .borders(Borders::TOP | Borders::BOTTOM)
@@ -236,11 +243,11 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         }
         frame.render_widget(Paragraph::new(build_footer(view, footer.width)), footer);
     }
-    if selector_open {
+    if view.model_selector.is_some() {
         draw_model_selector(frame, view, chunks[2]);
     }
     if view.tune_selector.is_some() {
-        draw_tune_selector(frame, view);
+        draw_tune_selector(frame, view, chunks[2]);
     }
     if let Some(area) = resume_area {
         draw_resume_list(frame, view, area);
