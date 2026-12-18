@@ -4,8 +4,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::anthropic::AnthropicProvider;
 use crate::openai::OpenAiProvider;
-use crate::provider::{DiscoveredModel, EventStream, Model, Provider, RequestOptions};
-use crate::{LlmMessage, Result, ToolSpec};
+use crate::provider::{EventStream, Model, Provider, RequestOptions};
+use crate::{LlmMessage, ToolSpec};
 
 /// 统一 Provider 包装，agent 层持有它即可透明切换协议。
 #[derive(Debug, Clone)]
@@ -25,13 +25,6 @@ impl LlmProvider {
         }
     }
 
-    /// 从各家 `/models` 端点发现模型，鉴权头由具体实现决定。
-    pub async fn fetch_models(&self) -> Result<Vec<DiscoveredModel>> {
-        match self {
-            LlmProvider::OpenAi(provider) => provider.fetch_models().await,
-            LlmProvider::Anthropic(provider) => provider.fetch_models().await,
-        }
-    }
 }
 
 impl Provider for LlmProvider {
@@ -79,6 +72,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::Result;
 
     /// 最小 SSE 响应，仅供假 server 返回。
     const OPENAI_SSE: &str =

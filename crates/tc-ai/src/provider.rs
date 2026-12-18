@@ -144,23 +144,6 @@ impl Model {
     }
 }
 
-/// 从 OpenAI 兼容端点发现的模型元数据；可序列化为目录缓存。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveredModel {
-    /// 模型 ID。
-    pub id: String,
-    /// 上下文窗口。
-    pub context_window: u32,
-    /// 是否支持思考。
-    pub reasoning: bool,
-    /// 推荐思考等级。
-    pub reasoning_effort: Option<String>,
-    /// 接口是否显式给出上下文窗口。
-    pub context_window_provided: bool,
-    /// 接口是否显式给出思考能力。
-    pub reasoning_provided: bool,
-}
-
 /// 单次请求的可选参数。
 #[derive(Debug, Clone, Default)]
 pub struct RequestOptions {

@@ -7,7 +7,7 @@ use crate::compact;
 use crate::context;
 use crate::session::{Session, SessionManager};
 use tc_ai::{LlmProvider, Model, Provider};
-use tc_config::{self, Config, Env, ModelOverride, Profile};
+use tc_config::{self, Config, Env, Profile};
 use tc_core::{
     AgentEndReason, AgentEvent, AgentMessage, AgentOptions, AgentRun, AgentRunOutcome,
     ContextTransform, ExtensionRegistry, RunAgentExtensionsParams, StopNotice,
@@ -57,8 +57,6 @@ pub(crate) struct RunOnceParams<'a> {
     pub(crate) options: RunOptions,
     /// 可选模型列表，命令处理会更新它。
     pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
-    /// 当前模型覆盖项。
-    pub(crate) overrides: &'a [ModelOverride],
 }
 
 /// 会话收尾的入参集合。
@@ -109,7 +107,6 @@ pub(crate) async fn run_once(params: RunOnceParams<'_>) -> Result<(), Box<dyn Er
         extensions,
         options,
         choices,
-        overrides,
     } = params;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let prompt = match options.prompt {
@@ -122,16 +119,7 @@ pub(crate) async fn run_once(params: RunOnceParams<'_>) -> Result<(), Box<dyn Er
     eprintln!("[provider] {} ({})", model.provider, model.id);
 
     if let Some(command) = prompt.strip_prefix('/') {
-        return handle_command(
-            command.trim(),
-            config,
-            env,
-            provider,
-            model,
-            choices,
-            overrides,
-        )
-        .await;
+        return handle_command(command.trim(), config, env, provider, model, choices).await;
     }
 
     let mut manager = SessionManager::new(Profile::current(), env);
@@ -675,7 +663,6 @@ mod tests {
             extensions,
             options,
             choices: &mut choices,
-            overrides: &[],
         })
         .await
         .unwrap_err();
@@ -765,7 +752,6 @@ mod tests {
             extensions,
             options,
             choices: &mut choices,
-            overrides: &[],
         })
         .await
         .unwrap_err();

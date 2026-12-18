@@ -1,10 +1,8 @@
 //! 模型目录快照、候选选择与运行时切换。
 
-mod catalog;
 mod command;
 mod selection;
 
-pub(crate) use catalog::refresh_catalog;
 pub(crate) use command::{
     ModelCmdCtx, apply_model_command, model_arg, open_model_selector, select_model_runtime,
 };

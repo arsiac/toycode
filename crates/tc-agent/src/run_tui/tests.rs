@@ -384,19 +384,15 @@ async fn running_model_command_opens_selector() {
     let flow = dispatch_running(parse_command("model"), &mut run_ctx).await;
     assert_eq!(flow, Flow::Continue);
     assert!(pending_switch.is_empty());
-    match model_ui_rx.try_recv().unwrap() {
-        ModelUi::Open {
-            choices,
-            search,
-            status,
-        } => {
-            assert_eq!(choices.len(), 2);
-            assert_eq!(search, "");
-            assert!(status.contains("after this turn"));
-            assert!(choices.iter().any(|choice| choice.current));
-        }
-        ModelUi::Update { .. } => panic!("selector should open"),
-    }
+    let ModelUi::Open {
+        choices,
+        search,
+        status,
+    } = model_ui_rx.try_recv().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(search, "");
+    assert!(status.contains("after this turn"));
+    assert!(choices.iter().any(|choice| choice.current));
 }
 
 #[test]

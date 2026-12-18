@@ -72,10 +72,7 @@ pub(super) async fn dispatch_idle(
             let switched = apply_model_command(
                 &arg,
                 &mut ModelCmdCtx {
-                    config: ctx.config,
-                    env: ctx.env,
                     choices: ctx.choices,
-                    overrides: ctx.overrides,
                     provider: ctx.provider,
                     model: ctx.model,
                     model_ui_tx: ctx.sockets.model_ui,

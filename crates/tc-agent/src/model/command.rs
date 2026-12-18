@@ -1,9 +1,8 @@
 //! `/model` 命令解析、选择器交互与运行时模型切换。
 
-use super::{refresh_catalog, runtime_from_choice};
-use crate::tune::apply_all_overrides;
+use super::runtime_from_choice;
 use tc_ai::{LlmProvider, Model};
-use tc_config::{self, Config, Env, ModelOverride};
+use tc_config;
 use tc_core::AgentEvent;
 use tc_tui::{ModelChoiceInfo, ModelUi};
 use tokio::sync::mpsc;
@@ -67,10 +66,7 @@ fn log_model_switched(model: &Model, provider: &LlmProvider) {
 
 /// `/model` 命令的借用视图，收口长参数。
 pub(crate) struct ModelCmdCtx<'a> {
-    pub(crate) config: &'a Config,
-    pub(crate) env: &'a Env,
     pub(crate) choices: &'a mut Vec<tc_config::ModelChoice>,
-    pub(crate) overrides: &'a [ModelOverride],
     pub(crate) provider: &'a mut LlmProvider,
     pub(crate) model: &'a mut Model,
     pub(crate) model_ui_tx: &'a mpsc::UnboundedSender<ModelUi>,
@@ -85,30 +81,11 @@ pub(crate) async fn apply_model_command(
     ctx: &mut ModelCmdCtx<'_>,
 ) -> Option<tc_config::ModelSelection> {
     let arg = arg.trim();
-    let cached = if arg.is_empty() {
-        None
-    } else {
-        tc_config::find_model_choice(ctx.choices, arg).ok().cloned()
-    };
-    let report = if arg.is_empty() || cached.is_none() {
-        let report = refresh_catalog(ctx.config, ctx.env, ctx.choices, None).await;
-        // 重新发现的模型是纯 base，补应用覆盖后再供选择与切换。
-        apply_all_overrides(ctx.choices, ctx.overrides);
-        Some(report)
-    } else {
-        None
-    };
-    // 刷新成功时不提示，只有在失败/降级时把诊断显示在选择器顶部。
-    let status = report
-        .as_ref()
-        .filter(|report| !report.failures.is_empty())
-        .map(|report| report.status.clone())
-        .unwrap_or_default();
     if arg.is_empty() {
-        open_model_selector(ctx.choices, ctx.model, "", &status, ctx.model_ui_tx);
+        open_model_selector(ctx.choices, ctx.model, "", "", ctx.model_ui_tx);
         return None;
     }
-    let choice = cached.or_else(|| tc_config::find_model_choice(ctx.choices, arg).ok().cloned());
+    let choice = tc_config::find_model_choice(ctx.choices, arg).ok().cloned();
     match choice {
         Some(choice) => match runtime_from_choice(&choice) {
             Ok((next_provider, next_model)) => {
@@ -133,7 +110,7 @@ pub(crate) async fn apply_model_command(
             }
         },
         None => {
-            open_model_selector(ctx.choices, ctx.model, arg, &status, ctx.model_ui_tx);
+            open_model_selector(ctx.choices, ctx.model, arg, "", ctx.model_ui_tx);
             None
         }
     }
@@ -203,26 +180,12 @@ mod tests {
         let (info_tx, mut info_rx) = mpsc::unbounded_channel();
         let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        let config = Config {
-            agent: tc_config::AgentConfig::default(),
-            defaults: tc_config::DefaultConfig::default(),
-            logging: tc_config::LoggingConfig::default(),
-            session: tc_config::SessionConfig::default(),
-            display: tc_config::DisplayConfig::default(),
-            tools: tc_config::ToolsConfig::default(),
-            overrides: Vec::new(),
-            providers: std::collections::BTreeMap::new(),
-        };
-        let env = tc_config::Env::default();
 
         assert!(
             apply_model_command(
                 "",
                 &mut ModelCmdCtx {
-                    config: &config,
-                    env: &env,
                     choices: &mut choices,
-                    overrides: &[],
                     provider: &mut provider,
                     model: &mut model,
                     model_ui_tx: &model_ui_tx,
@@ -234,16 +197,14 @@ mod tests {
             .await
             .is_none()
         );
-        match model_ui_rx.recv().await.unwrap() {
-            ModelUi::Open {
-                choices, search, ..
-            } => {
-                assert_eq!(choices.len(), 2);
-                assert!(choices.iter().any(|choice| choice.current));
-                assert!(search.is_empty());
-            }
-            ModelUi::Update { .. } => panic!("selector should open"),
-        }
+        let ModelUi::Open {
+            choices: open_choices,
+            search,
+            ..
+        } = model_ui_rx.recv().await.unwrap();
+        assert_eq!(open_choices.len(), 2);
+        assert!(open_choices.iter().any(|choice| choice.current));
+        assert!(search.is_empty());
         assert!(notice_rx.try_recv().is_err());
         assert!(events_rx.try_recv().is_err());
 
@@ -251,10 +212,7 @@ mod tests {
             apply_model_command(
                 "b/two",
                 &mut ModelCmdCtx {
-                    config: &config,
-                    env: &env,
                     choices: &mut choices,
-                    overrides: &[],
                     provider: &mut provider,
                     model: &mut model,
                     model_ui_tx: &model_ui_tx,
@@ -288,10 +246,7 @@ mod tests {
             apply_model_command(
                 "missing",
                 &mut ModelCmdCtx {
-                    config: &config,
-                    env: &env,
                     choices: &mut choices,
-                    overrides: &[],
                     provider: &mut provider,
                     model: &mut model,
                     model_ui_tx: &model_ui_tx,
@@ -303,9 +258,7 @@ mod tests {
             .await
             .is_none()
         );
-        match model_ui_rx.recv().await.unwrap() {
-            ModelUi::Open { search, .. } => assert_eq!(search, "missing"),
-            ModelUi::Update { .. } => panic!("selector should open"),
-        }
+        let ModelUi::Open { search, .. } = model_ui_rx.recv().await.unwrap();
+        assert_eq!(search, "missing");
     }
 }

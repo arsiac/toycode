@@ -121,13 +121,6 @@ pub enum ModelUi {
         /// 目录刷新状态。
         status: String,
     },
-    /// 更新候选列表与刷新状态。
-    Update {
-        /// 候选列表。
-        choices: Vec<ModelChoiceInfo>,
-        /// 目录刷新状态。
-        status: String,
-    },
 }
 
 /// 会话恢复面板中的一条候选会话。

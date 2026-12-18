@@ -496,10 +496,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
             let switched = apply_model_command(
                 &arg,
                 &mut ModelCmdCtx {
-                    config,
-                    env,
                     choices,
-                    overrides: &overrides,
                     provider: &mut provider,
                     model: &mut model,
                     model_ui_tx,

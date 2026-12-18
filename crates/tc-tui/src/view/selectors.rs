@@ -78,25 +78,6 @@ impl ModelSelectorState {
         state
     }
 
-    /// 替换候选并尽量保留当前选中项。
-    fn update(&mut self, mut choices: Vec<ModelChoiceInfo>, status: String) {
-        let selected = self
-            .selected_ref()
-            .map(|choice| (choice.provider.clone(), choice.id.clone()));
-        Self::sort_choices(&mut choices);
-        self.choices = choices;
-        self.status = status;
-        self.filter();
-        if let Some((provider, id)) = selected
-            && let Some(index) = self
-                .filtered
-                .iter()
-                .position(|&i| self.choices[i].provider == provider && self.choices[i].id == id)
-        {
-            self.selected = index;
-        }
-    }
-
     /// 按当前搜索词重新过滤。
     fn filter(&mut self) {
         let query = self.query_text().trim().to_lowercase();
@@ -268,21 +249,13 @@ impl ResumeSelectorState {
 impl ViewState {
     /// 应用产品层发来的模型选择器消息。
     pub fn apply_model_ui(&mut self, message: ModelUi) {
-        match message {
-            ModelUi::Open {
-                choices,
-                search,
-                status,
-            } => {
-                self.close_completion();
-                self.model_selector = Some(ModelSelectorState::new(choices, search, status));
-            }
-            ModelUi::Update { choices, status } => {
-                if let Some(selector) = self.model_selector.as_mut() {
-                    selector.update(choices, status);
-                }
-            }
-        }
+        let ModelUi::Open {
+            choices,
+            search,
+            status,
+        } = message;
+        self.close_completion();
+        self.model_selector = Some(ModelSelectorState::new(choices, search, status));
     }
 
     /// 关闭模型选择器。

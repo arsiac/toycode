@@ -15,7 +15,7 @@ use tc_config::{self, Config, Env, Profile};
 use tc_core::{AgentMessage, ContextTransform, ExtensionRegistry, wrap_tool_definition};
 use tracing::{debug, info, warn};
 
-use crate::model::{format_model_list, refresh_catalog, runtime_from_choice, select_choice};
+use crate::model::{format_model_list, runtime_from_choice, select_choice};
 use crate::run_once::{RunOnceParams, run_once};
 use crate::run_tui::{NoticeHints, TuiRun, run_tui_mode, run_tui_notice, run_tui_setup};
 use crate::tune::{TuneState, apply_all_overrides, effective_for_config};
@@ -211,8 +211,7 @@ pub(crate) async fn handle_command(
     env: &Env,
     provider: &LlmProvider,
     model: &Model,
-    choices: &mut Vec<tc_config::ModelChoice>,
-    overrides: &[tc_config::ModelOverride],
+    choices: &mut [tc_config::ModelChoice],
 ) -> Result<(), Box<dyn Error>> {
     let (name, arg) = command
         .split_once(char::is_whitespace)
@@ -231,40 +230,23 @@ pub(crate) async fn handle_command(
         }
         "model" => {
             let arg = arg.trim();
-            let cached = if arg.is_empty() {
-                None
-            } else {
-                tc_config::find_model_choice(choices, arg).ok().cloned()
-            };
-            let status = if arg.is_empty() || cached.is_none() {
-                let report = refresh_catalog(config, env, choices, None).await;
-                apply_all_overrides(choices, overrides);
-                Some(report.status)
-            } else {
-                None
-            };
             if arg.is_empty() {
-                if let Some(status) = status {
-                    eprintln!("[model] {status}");
-                }
                 for line in format_model_list(choices, model).lines() {
                     eprintln!("{line}");
                 }
                 return Ok(());
             }
-            if let Some(choice) =
-                cached.or_else(|| tc_config::find_model_choice(choices, arg).ok().cloned())
-            {
+            if let Ok(choice) = tc_config::find_model_choice(choices, arg) {
                 eprintln!(
                     "[model] target {}/{} (use --provider/--model to select at startup)",
                     choice.provider, choice.model.id
                 );
             } else {
-                let mut message = tc_config::ModelChoiceError::NotFound(arg.to_owned()).to_string();
-                if let Some(status) = status {
-                    message.push_str(&format!("; {status}"));
-                }
-                return Err(message.into());
+                return Err(
+                    tc_config::ModelChoiceError::NotFound(arg.to_owned())
+                        .to_string()
+                        .into(),
+                );
             }
         }
         "new" => {
@@ -391,32 +373,9 @@ fn fallback_notice(from: &str, reason: &str, to: &str) -> String {
     format!("Provider {from} unavailable: {reason}. Using {to} instead.")
 }
 
-/// 把刷新失败汇总成欢迎区诊断。
-fn provider_diagnostics(failures: &[(String, String)]) -> Option<String> {
-    if failures.is_empty() {
-        return None;
-    }
-    Some(
-        failures
-            .iter()
-            .map(|(id, reason)| format!("Provider {id} unavailable: {reason}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
-/// 把降级说明与其他 provider 的失败合并为单条诊断。
-fn merge_fallback_notice(base: String, failures: &[(String, String)], selected: &str) -> String {
-    let others: Vec<(String, String)> = failures
-        .iter()
-        .filter(|(id, _)| id != selected)
-        .cloned()
-        .collect();
-    match provider_diagnostics(&others) {
-        Some(diagnostics) => format!("{base}\n{diagnostics}"),
-        None => base,
-    }
-}
+/// 无可用模型时的状态文案（仅静态配置，无动态发现）。
+const NO_MODELS_STATUS: &str =
+    "No models configured. Add [[provider.<id>.models]] entries to the config file.";
 
 /// 生成无模型时欢迎区的配置诊断。
 fn provider_issue_notice(status: &str) -> String {
@@ -482,14 +441,10 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
     }
     let tune_state = TuneState::load(Profile::current(), env);
     let overrides = effective_for_config(config, &tune_state);
-    let report = refresh_catalog(config, env, &mut choices, None).await;
     apply_all_overrides(&mut choices, &overrides);
-    info!(status = %report.status, provider = %provider_id, "model catalog snapshot ready");
+    info!(provider = %provider_id, "model choices ready");
     let (choice, notice) = if has_candidates(&choices, &provider_id) {
-        (
-            choose_start_model(&choices, &selection)?,
-            provider_diagnostics(&report.failures),
-        )
+        (choose_start_model(&choices, &selection)?, None)
     } else {
         let mut preferred = vec![provider_id.as_str()];
         preferred.extend(config.providers.keys().map(String::as_str));
@@ -498,19 +453,13 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
             .map(str::to_owned);
         match fallback {
             Some(fallback_id) => {
-                let reason = report
-                    .failures
-                    .iter()
-                    .find(|(id, _)| id == &provider_id)
-                    .map(|(_, reason)| reason.as_str())
-                    .unwrap_or("no models available");
-                let base_notice = fallback_notice(&provider_id, reason, &fallback_id);
-                let notice = merge_fallback_notice(base_notice, &report.failures, &provider_id);
+                let reason = "no models configured";
+                let notice = fallback_notice(&provider_id, reason, &fallback_id);
                 warn!(
                     from = %provider_id,
                     to = %fallback_id,
                     %reason,
-                    "provider unavailable, using fallback"
+                    "provider has no models, using fallback"
                 );
                 let choice = choose_start_model(
                     &choices,
@@ -530,12 +479,12 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                             env,
                             config,
                             extensions,
-                            provider_issue_notice(&report.status),
+                            provider_issue_notice(NO_MODELS_STATUS),
                             NoticeHints::for_no_models(),
                         )
                         .await
                     }
-                    RunMode::Text | RunMode::Json => Err(no_models_error(&report.status)),
+                    RunMode::Text | RunMode::Json => Err(no_models_error(NO_MODELS_STATUS)),
                 };
             }
         }
@@ -592,7 +541,6 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
                 extensions,
                 options,
                 choices: &mut choices,
-                overrides: &overrides,
             })
             .await
         }
@@ -648,38 +596,11 @@ mod tests {
     }
 
     #[test]
-    fn provider_diagnostics_lists_all_failures() {
-        assert!(provider_diagnostics(&[]).is_none());
-        let failures = vec![
-            ("xunfei".to_owned(), "env file missing".to_owned()),
-            ("cloud".to_owned(), "API returned 401".to_owned()),
-        ];
-        let text = provider_diagnostics(&failures).expect("diagnostics for failures");
-        assert!(text.contains("Provider xunfei unavailable: env file missing"));
-        assert!(text.contains("Provider cloud unavailable: API returned 401"));
-        assert_eq!(text.lines().count(), 2);
-    }
-
-    #[test]
-    fn merge_fallback_notice_drops_selected_provider_failure() {
-        let failures = vec![
-            ("first".to_owned(), "API returned 401".to_owned()),
-            ("third".to_owned(), "env file missing".to_owned()),
-        ];
-        let base = fallback_notice("first", "API returned 401", "second");
-        let text = merge_fallback_notice(base, &failures, "first");
-        assert_eq!(text.matches("Provider first unavailable").count(), 1);
-        assert!(text.contains("Using second instead."));
-        assert!(text.contains("Provider third unavailable: env file missing"));
-    }
-
-    #[test]
     fn provider_issue_notice_includes_status_and_guidance() {
-        let status = "Could not refresh agens-cn (API returned 401: check API key and base_url); showing cached models.";
-        let notice = provider_issue_notice(status);
+        let notice = provider_issue_notice(NO_MODELS_STATUS);
         assert!(notice.contains("[Providers]"));
         assert!(notice.contains("No models available."));
-        assert!(notice.contains(status));
+        assert!(notice.contains(NO_MODELS_STATUS));
         assert!(notice.contains("Check api_key_env / env_file and base_url"));
     }
 
@@ -1002,7 +923,7 @@ mod tests {
         let model = Model::new("m", "fake");
         let mut choices = Vec::new();
 
-        handle_command("fork", &config, &env, &provider, &model, &mut choices, &[])
+        handle_command("fork", &config, &env, &provider, &model, &mut choices)
             .await
             .unwrap();
         assert_eq!(
@@ -1019,7 +940,6 @@ mod tests {
             &provider,
             &model,
             &mut choices,
-            &[],
         )
         .await
         .unwrap();

@@ -14,8 +14,7 @@ use crate::retry::{
     RETRY_BASE_DELAY, RETRY_MAX_DELAY, backoff_delay, is_retryable, parse_retry_after,
 };
 use crate::{
-    DiscoveredModel, Error, EventStream, LlmMessage, Model, Provider, RequestOptions, Result,
-    ToolSpec,
+    Error, EventStream, LlmMessage, Model, Provider, RequestOptions, Result, ToolSpec,
 };
 
 mod cache;
@@ -59,15 +58,6 @@ impl AnthropicProvider {
         Self::with_client_timeout(base_url, api_key, reqwest::Client::new(), timeout_secs)
     }
 
-    /// 用自定义 HTTP 客户端构造 Provider，超时取默认值。
-    pub fn with_client(
-        base_url: impl Into<String>,
-        api_key: impl Into<String>,
-        client: reqwest::Client,
-    ) -> Self {
-        Self::with_client_timeout(base_url, api_key, client, DEFAULT_TIMEOUT_SECS)
-    }
-
     /// 用自定义客户端与超时秒数构造 Provider，便于测试或定制连接参数。
     pub fn with_client_timeout(
         base_url: impl Into<String>,
@@ -95,61 +85,6 @@ impl AnthropicProvider {
         self.max_retries
     }
 
-    /// 从 `/models` 发现模型；该端点不提供上下文与推理元数据，一律用默认值。
-    pub async fn fetch_models(&self) -> Result<Vec<DiscoveredModel>> {
-        let url = format!("{}/models", self.base_url);
-        debug!(url = %url, "discovering models");
-        let response = self
-            .client
-            .get(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .send()
-            .await?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            warn!(
-                url = %url,
-                status = status.as_u16(),
-                body = %crate::openai::clip_response(&text),
-                "model discovery failed"
-            );
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: text,
-            });
-        }
-        let value: Value = match serde_json::from_str(&text) {
-            Ok(value) => value,
-            Err(error) => {
-                warn!(
-                    url = %url,
-                    error = %error,
-                    body = %crate::openai::clip_response(&text),
-                    "failed to parse model catalog"
-                );
-                return Err(error.into());
-            }
-        };
-        let Some(data) = value.get("data").and_then(Value::as_array) else {
-            return Ok(Vec::new());
-        };
-        Ok(data
-            .iter()
-            .filter_map(|item| {
-                let id = item.get("id")?.as_str()?;
-                Some(DiscoveredModel {
-                    id: id.to_owned(),
-                    context_window: crate::openai::DEFAULT_CONTEXT_WINDOW,
-                    reasoning: true,
-                    reasoning_effort: None,
-                    context_window_provided: false,
-                    reasoning_provided: false,
-                })
-            })
-            .collect())
-    }
 }
 
 /// 一次流式请求的失败结果：统一错误 + 可选的服务端重试提示。
@@ -469,35 +404,6 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Err(Error::Api { status: 401, .. })))
         );
-    }
-
-    #[tokio::test]
-    async fn fetch_models_reads_anthropic_endpoint() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let body = r#"{"data":[{"id":"claude-sonnet-4","display_name":"Claude Sonnet 4"},{"type":"model"}]}"#;
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request).await;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(response.as_bytes()).await;
-        });
-        let provider = AnthropicProvider::new(format!("http://{addr}"), "key");
-        let models = provider.fetch_models().await.unwrap();
-        server.await.unwrap();
-        assert_eq!(models.len(), 1, "entries without id are skipped");
-        assert_eq!(models[0].id, "claude-sonnet-4");
-        assert_eq!(
-            models[0].context_window,
-            crate::openai::DEFAULT_CONTEXT_WINDOW
-        );
-        assert!(models[0].reasoning);
-        assert!(!models[0].context_window_provided);
     }
 
     #[test]
