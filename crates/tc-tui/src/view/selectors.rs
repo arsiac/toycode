@@ -37,7 +37,12 @@ fn model_match_score(choice: &ModelChoiceInfo, query: &str) -> Option<usize> {
     if id.contains(query) {
         return Some(3);
     }
-    if qualified.contains(query) || choice.provider_name.to_lowercase().contains(query) {
+    let provider_name = choice
+        .provider_name
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    if qualified.contains(query) || provider_name.contains(query) {
         return Some(4);
     }
     let mut chars = qualified.chars();

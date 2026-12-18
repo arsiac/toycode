@@ -546,7 +546,7 @@ pub async fn run(env: &Env, config: &Config, options: RunOptions) -> Result<(), 
     }
     info!(
         provider = %choice.provider,
-        name = %choice.provider_name,
+        name = ?choice.provider_name,
         kind = %choice.kind,
         model = %choice.model.id,
         context_window = choice.model.context_window,
@@ -748,7 +748,7 @@ mod tests {
     fn test_choice(provider: &str, model: &str) -> tc_config::ModelChoice {
         tc_config::ModelChoice {
             provider: provider.to_owned(),
-            provider_name: provider.to_owned(),
+            provider_name: Some(provider.to_owned()),
             kind: "openai-completions".to_owned(),
             base_url: "http://localhost".to_owned(),
             timeout: 30,

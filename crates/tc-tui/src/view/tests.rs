@@ -174,21 +174,21 @@ fn model_selector_sorts_and_filters() {
         choices: vec![
             ModelChoiceInfo {
                 provider: "a".into(),
-                provider_name: "A".into(),
+                provider_name: Some("A".into()),
                 id: "alpha".into(),
                 default: false,
                 current: false,
             },
             ModelChoiceInfo {
                 provider: "b".into(),
-                provider_name: "B".into(),
+                provider_name: Some("B".into()),
                 id: "beta".into(),
                 default: true,
                 current: false,
             },
             ModelChoiceInfo {
                 provider: "c".into(),
-                provider_name: "C".into(),
+                provider_name: Some("C".into()),
                 id: "gamma".into(),
                 default: false,
                 current: true,
@@ -220,7 +220,7 @@ fn model_selector_search_cursor_moves_and_edits() {
     view.apply_model_ui(ModelUi::Open {
         choices: vec![ModelChoiceInfo {
             provider: "a".into(),
-            provider_name: "A".into(),
+            provider_name: Some("A".into()),
             id: "alpha".into(),
             default: false,
             current: false,

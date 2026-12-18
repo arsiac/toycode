@@ -471,7 +471,7 @@ mod tests {
             "p".to_owned(),
             ProviderEntry {
                 id: "p".to_owned(),
-                name: "P".to_owned(),
+                name: Some("P".to_owned()),
                 kind: "openai-completions".to_owned(),
                 base_url,
                 default_model: None,
@@ -552,7 +552,7 @@ mod tests {
     fn discovered_choice_applies_defaults_when_endpoint_omits_metadata() {
         let entry = ProviderEntry {
             id: "p".to_owned(),
-            name: "P".to_owned(),
+            name: Some("P".to_owned()),
             kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             default_model: None,
@@ -1011,7 +1011,7 @@ mod tests {
             "fresh".to_owned(),
             ProviderEntry {
                 id: "fresh".to_owned(),
-                name: "Fresh".to_owned(),
+                name: Some("Fresh".to_owned()),
                 kind: "openai-completions".to_owned(),
                 base_url: "http://127.0.0.1:1/v1".to_owned(),
                 default_model: None,
@@ -1026,7 +1026,7 @@ mod tests {
             "hang".to_owned(),
             ProviderEntry {
                 id: "hang".to_owned(),
-                name: "Hang".to_owned(),
+                name: Some("Hang".to_owned()),
                 kind: "openai-completions".to_owned(),
                 base_url: hang.address.clone(),
                 default_model: None,
@@ -1103,7 +1103,7 @@ mod tests {
             "fresh".to_owned(),
             ProviderEntry {
                 id: "fresh".to_owned(),
-                name: "Fresh".to_owned(),
+                name: Some("Fresh".to_owned()),
                 kind: "openai-completions".to_owned(),
                 base_url: "http://127.0.0.1:1/v1".to_owned(),
                 default_model: None,
@@ -1118,7 +1118,7 @@ mod tests {
             "ok".to_owned(),
             ProviderEntry {
                 id: "ok".to_owned(),
-                name: "Ok".to_owned(),
+                name: Some("Ok".to_owned()),
                 kind: "openai-completions".to_owned(),
                 base_url: ok.address.clone(),
                 default_model: None,

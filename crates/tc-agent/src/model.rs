@@ -19,7 +19,7 @@ pub(crate) mod testing {
     ) -> tc_config::ModelChoice {
         tc_config::ModelChoice {
             provider: provider.to_owned(),
-            provider_name: provider.to_uppercase(),
+            provider_name: Some(provider.to_uppercase()),
             kind: "openai-completions".to_owned(),
             base_url: "http://localhost/v1".to_owned(),
             timeout: 30,

@@ -210,8 +210,8 @@ pub struct DefaultConfig {
 pub struct ProviderEntry {
     /// 配置键，用于 `--provider` 选择。
     pub id: String,
-    /// 展示名称。
-    pub name: String,
+    /// 展示名称；缺省时展示配置键。
+    pub name: Option<String>,
     /// 服务商类型。
     pub kind: String,
     /// API 基础地址。
@@ -235,8 +235,8 @@ pub struct ProviderEntry {
 pub struct ResolvedProvider {
     /// 配置键。
     pub id: String,
-    /// 展示名称。
-    pub name: String,
+    /// 展示名称；缺省时展示配置键。
+    pub name: Option<String>,
     /// 服务商类型。
     pub kind: String,
     /// API 基础地址。
@@ -274,8 +274,8 @@ impl ResolvedProvider {
 pub struct ModelChoice {
     /// provider 配置键。
     pub provider: String,
-    /// provider 展示名称。
-    pub provider_name: String,
+    /// provider 展示名称；缺省时展示配置键。
+    pub provider_name: Option<String>,
     /// 服务商类型。
     pub kind: String,
     /// API 基础地址。
@@ -754,7 +754,7 @@ mod api_key_tests {
     fn entry(env_file: Option<PathBuf>) -> ProviderEntry {
         ProviderEntry {
             id: "p".to_owned(),
-            name: "P".to_owned(),
+            name: Some("P".to_owned()),
             kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             default_model: None,

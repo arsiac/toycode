@@ -160,12 +160,9 @@ pub(super) fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
         };
         let id = truncate_display_width(&choice.id, width.saturating_sub(marker.len() + 2));
         let first = format!("{cursor} {id}{marker}");
-        let provider = if choice.provider_name.is_empty() {
-            &choice.provider
-        } else {
-            &choice.provider_name
-        };
-        let second = truncate_display_width(&format!("  {provider} ({})", choice.provider), width);
+        // 有展示名称时只显示名称，否则回退到 provider 配置键。
+        let provider = choice.provider_name.as_deref().unwrap_or(&choice.provider);
+        let second = truncate_display_width(&format!("  {provider}"), width);
         let style = if selected {
             Style::default()
                 .fg(PICKER_SELECTED_FG)

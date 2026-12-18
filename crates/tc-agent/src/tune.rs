@@ -483,7 +483,7 @@ mod tests {
         };
         let mut choices = vec![tc_config::ModelChoice {
             provider: "p".to_owned(),
-            provider_name: "p".to_owned(),
+            provider_name: Some("p".to_owned()),
             kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             timeout: 30,
@@ -570,7 +570,7 @@ mod tests {
         };
         let mut choices = vec![tc_config::ModelChoice {
             provider: "p".to_owned(),
-            provider_name: "p".to_owned(),
+            provider_name: Some("p".to_owned()),
             kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             timeout: 30,
@@ -620,7 +620,7 @@ mod tests {
         };
         let mut choices = vec![tc_config::ModelChoice {
             provider: "p".to_owned(),
-            provider_name: "p".to_owned(),
+            provider_name: Some("p".to_owned()),
             kind: "openai-completions".to_owned(),
             base_url: "http://x".to_owned(),
             timeout: 30,

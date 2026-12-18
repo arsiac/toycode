@@ -255,7 +255,7 @@ fn parse_config(text: &str, dir: &Path) -> Result<Config, ConfigError> {
         providers.insert(
             id.clone(),
             ProviderEntry {
-                name: entry.name.unwrap_or_else(|| id.clone()),
+                name: entry.name,
                 id,
                 kind: entry
                     .kind
@@ -1032,7 +1032,10 @@ reasoning_effort = "low"
         let config = load(Profile::Dev, &dev_env(&root)).unwrap();
         assert_eq!(config.providers.len(), 2);
         assert_eq!(config.defaults.provider.as_deref(), Some("local"));
-        assert_eq!(config.providers["local"].name, "Local Service");
+        assert_eq!(
+            config.providers["local"].name.as_deref(),
+            Some("Local Service")
+        );
         assert_eq!(config.providers["openai"].kind, "openai-completions");
         assert_eq!(config.providers["local"].env_file, Some(dir.join(".env")));
         let _ = fs::remove_dir_all(&root);
@@ -1149,7 +1152,10 @@ reasoning_effort = "low"
         fs::write(dir.join(CONFIG_FILE), MULTI).unwrap();
         let config = load_or_generate(&dir.join(CONFIG_FILE));
         assert_eq!(config.providers.len(), 2);
-        assert_eq!(config.providers["local"].name, "Local Service");
+        assert_eq!(
+            config.providers["local"].name.as_deref(),
+            Some("Local Service")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

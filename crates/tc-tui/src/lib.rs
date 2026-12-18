@@ -100,8 +100,8 @@ impl FooterInfo {
 pub struct ModelChoiceInfo {
     /// provider 配置键。
     pub provider: String,
-    /// provider 展示名称。
-    pub provider_name: String,
+    /// provider 展示名称；缺省时展示配置键。
+    pub provider_name: Option<String>,
     /// 模型 ID。
     pub id: String,
     /// 是否为默认模型。

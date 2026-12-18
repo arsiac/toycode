@@ -824,14 +824,14 @@ fn model_selector_uses_picker_style() {
         choices: vec![
             crate::ModelChoiceInfo {
                 provider: "local".to_owned(),
-                provider_name: "Local Provider".to_owned(),
+                provider_name: Some("Local Provider".to_owned()),
                 id: "alpha".to_owned(),
                 default: false,
                 current: true,
             },
             crate::ModelChoiceInfo {
                 provider: "cloud".to_owned(),
-                provider_name: "Cloud".to_owned(),
+                provider_name: Some("Cloud".to_owned()),
                 id: "beta".to_owned(),
                 default: true,
                 current: false,
@@ -903,7 +903,7 @@ fn model_selector_status_wraps_fully_in_orange() {
     let choices = (0..40)
         .map(|index| crate::ModelChoiceInfo {
             provider: "local".to_owned(),
-            provider_name: "Local".to_owned(),
+            provider_name: Some("Local".to_owned()),
             id: format!("model-{index:02}"),
             default: false,
             current: index == 0,

@@ -48,14 +48,14 @@ async fn model_selector_keys_filter_and_submit() {
         choices: vec![
             ModelChoiceInfo {
                 provider: "a".into(),
-                provider_name: "A".into(),
+                provider_name: Some("A".into()),
                 id: "alpha".into(),
                 default: false,
                 current: true,
             },
             ModelChoiceInfo {
                 provider: "b".into(),
-                provider_name: "B".into(),
+                provider_name: Some("B".into()),
                 id: "beta".into(),
                 default: true,
                 current: false,
@@ -101,7 +101,7 @@ async fn model_selector_cursor_moves_within_query() {
     view.apply_model_ui(ModelUi::Open {
         choices: vec![ModelChoiceInfo {
             provider: "a".into(),
-            provider_name: "A".into(),
+            provider_name: Some("A".into()),
             id: "alpha".into(),
             default: false,
             current: false,
