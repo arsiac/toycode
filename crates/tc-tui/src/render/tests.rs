@@ -846,7 +846,14 @@ fn model_selector_uses_picker_style() {
         .flat_map(|y| (0..buffer.area.width).map(move |x| buffer[(x, y)].symbol().to_owned()))
         .collect();
     assert!(text.contains("Select model"));
-    assert!(text.contains("╭"), "selector should have a rounded border");
+    assert!(
+        text.contains("─ Select model ─"),
+        "selector title should sit inside the top rule"
+    );
+    assert!(
+        !text.contains("╭") && !text.contains("╰") && !text.contains("│"),
+        "selector should not draw side borders"
+    );
     // 搜索框复用聊天输入框：默认光标为反向显示的块，可左右移动。
     let has_cursor = (0..buffer.area.height).any(|y| {
         (0..buffer.area.width).any(|x| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
@@ -865,12 +872,16 @@ fn model_selector_uses_picker_style() {
         "one blank line should separate the search box and the list"
     );
     assert!(
-        text.contains("alpha") && text.contains("Local Provider"),
-        "candidates should be shown on two lines"
+        text.contains("alpha [Local Provider]"),
+        "model and provider should share one line"
     );
     assert!(
-        text.contains("✓ current"),
-        "current model marker should be kept"
+        text.contains("* alpha"),
+        "current model check should sit before the model name"
+    );
+    assert!(
+        !text.contains("current") && !text.contains("default"),
+        "current/default labels should not be rendered"
     );
     let has_selected_style = (0..buffer.area.height).any(|y| {
         (0..buffer.area.width).any(|x| {
@@ -886,7 +897,7 @@ fn model_selector_uses_picker_style() {
     let help_row = (0..buffer.area.height)
         .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "↑"));
     let bottom_border = (0..buffer.area.height)
-        .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() == "╰"));
+        .find(|&y| (0..buffer.area.width).all(|x| buffer[(x, y)].symbol() == "─"));
     assert!(
         help_row.is_some_and(|help| bottom_border.is_some_and(|bottom| help + 1 == bottom)),
         "shortcut hint should sit on the line above the popup bottom border"

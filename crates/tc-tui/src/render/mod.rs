@@ -62,16 +62,44 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         })
         .sum::<usize>()
         .min(8);
-    let chunks = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(input_lines as u16 + 2),
-        Constraint::Length(completion_height),
-        Constraint::Length(2),
-    ])
-    .split(frame.area());
-    let (transcript, status, editor, completion, footer) =
-        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+    // 模型选择器接管底部输入区：按候选数量估算面板高度，至少保留历史与状态各一行。
+    let selector_height = view.model_selector.as_ref().map_or(0, |selector| {
+        let visible = selector.filtered.len().min(MAX_MODEL_VISIBLE);
+        // 面板：边框 2 + 搜索 1 + 留白 1 + 候选 + 计数 1 + 帮助 1，状态行另占一行与间距。
+        let status = if selector.status.is_empty() { 0 } else { 2 };
+        ((visible + 7 + status) as u16)
+            .min(frame.area().height.saturating_sub(2))
+            .max(5)
+    });
+    let selector_open = view.model_selector.is_some();
+    let chunks = if selector_open {
+        Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(selector_height),
+        ])
+        .split(frame.area())
+    } else {
+        Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(input_lines as u16 + 2),
+            Constraint::Length(completion_height),
+            Constraint::Length(2),
+        ])
+        .split(frame.area())
+    };
+    let (transcript, status, editor, completion, footer) = if selector_open {
+        (
+            chunks[0],
+            chunks[1],
+            Rect::default(),
+            Rect::default(),
+            Rect::default(),
+        )
+    } else {
+        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4])
+    };
 
     // 恢复面板停靠在历史区域内：左侧显示选中会话预览，右侧是会话列表。
     let (history_area, resume_area) = if view.resume_selector.is_some() {
@@ -163,51 +191,53 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
         notice.unwrap_or_else(|| view.status.clone())
     };
     frame.render_widget(Paragraph::new(status_text), status);
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .title(running_title(view, editor.width)),
-        editor,
-    );
-    let textarea_area = Rect {
-        x: editor.x.saturating_add(1),
-        y: editor.y.saturating_add(1),
-        width: editor.width.saturating_sub(2),
-        height: editor.height.saturating_sub(2).max(1),
-    };
-    frame.render_widget(&view.textarea, textarea_area);
-    if view.completion_open {
-        let width = completion.width as usize;
-        let items: Vec<Line<'static>> = view
-            .suggestions
-            .iter()
-            .skip(view.completion_offset)
-            .take(MAX_COMPLETION_VISIBLE)
-            .enumerate()
-            .map(|(offset_index, name)| {
-                let index = view.completion_offset + offset_index;
-                let selected = index == view.suggestion_index;
-                let prefix = if selected { "→ " } else { "  " };
-                let style = if selected {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-                // 正常宽度下命令名与箭头完整，仅说明按剩余窗口宽度硬截断。
-                let head = format!("{prefix}{name}  ");
-                let desc_width = width.saturating_sub(display_width(&head));
-                let desc = truncate_display_width(command_description(name), desc_width);
-                Line::from(vec![
-                    Span::styled(head, style),
-                    Span::styled(desc, Style::default().fg(Color::DarkGray)),
-                ])
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(items), completion);
+    if !selector_open {
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::TOP | Borders::BOTTOM)
+                .title(running_title(view, editor.width)),
+            editor,
+        );
+        let textarea_area = Rect {
+            x: editor.x.saturating_add(1),
+            y: editor.y.saturating_add(1),
+            width: editor.width.saturating_sub(2),
+            height: editor.height.saturating_sub(2).max(1),
+        };
+        frame.render_widget(&view.textarea, textarea_area);
+        if view.completion_open {
+            let width = completion.width as usize;
+            let items: Vec<Line<'static>> = view
+                .suggestions
+                .iter()
+                .skip(view.completion_offset)
+                .take(MAX_COMPLETION_VISIBLE)
+                .enumerate()
+                .map(|(offset_index, name)| {
+                    let index = view.completion_offset + offset_index;
+                    let selected = index == view.suggestion_index;
+                    let prefix = if selected { "→ " } else { "  " };
+                    let style = if selected {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    };
+                    // 正常宽度下命令名与箭头完整，仅说明按剩余窗口宽度硬截断。
+                    let head = format!("{prefix}{name}  ");
+                    let desc_width = width.saturating_sub(display_width(&head));
+                    let desc = truncate_display_width(command_description(name), desc_width);
+                    Line::from(vec![
+                        Span::styled(head, style),
+                        Span::styled(desc, Style::default().fg(Color::DarkGray)),
+                    ])
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(items), completion);
+        }
+        frame.render_widget(Paragraph::new(build_footer(view, footer.width)), footer);
     }
-    frame.render_widget(Paragraph::new(build_footer(view, footer.width)), footer);
-    if view.model_selector.is_some() {
-        draw_model_selector(frame, view);
+    if selector_open {
+        draw_model_selector(frame, view, chunks[2]);
     }
     if view.tune_selector.is_some() {
         draw_tune_selector(frame, view);

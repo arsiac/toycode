@@ -25,7 +25,9 @@ use crate::app::{
     build_transform, find_previous_summary, git_branch, lineage_text, load_session,
     provider_setup_notice, short_cwd, tool_summary, visible_tool_names,
 };
-use crate::model::{ModelCmdCtx, apply_model_command, model_arg, select_model_runtime};
+use crate::model::{
+    ModelCmdCtx, apply_model_command, model_arg, open_model_selector, select_model_runtime,
+};
 use crate::run_once::{CompactionGuard, FinishSessionParams, finish_session};
 use crate::tune::{CommitCtx, TuneState, commit, field_infos, tune_arg, tune_set_arg};
 use tc_config::ModelOverride;
@@ -373,6 +375,7 @@ pub(crate) async fn run_tui_mode(run: TuiRun<'_>) -> Result<(), Box<dyn Error>> 
                             let mut run_ctx = RunCtx {
                                 provider: &provider,
                                 model: &model,
+                                choices,
                                 extensions: &extensions,
                                 cancel: &cancel,
                                 manager: &mut manager,

@@ -5,7 +5,9 @@ mod command;
 mod selection;
 
 pub(crate) use catalog::refresh_catalog;
-pub(crate) use command::{ModelCmdCtx, apply_model_command, model_arg, select_model_runtime};
+pub(crate) use command::{
+    ModelCmdCtx, apply_model_command, model_arg, open_model_selector, select_model_runtime,
+};
 pub(crate) use selection::{format_model_list, runtime_from_choice, select_choice};
 
 /// 跨模块共享的测试夹具。

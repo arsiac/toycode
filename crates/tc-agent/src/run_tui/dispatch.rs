@@ -49,6 +49,7 @@ pub(super) struct IdleCtx<'a> {
 pub(super) struct RunCtx<'a> {
     pub(super) provider: &'a LlmProvider,
     pub(super) model: &'a Model,
+    pub(super) choices: &'a mut Vec<tc_config::ModelChoice>,
     pub(super) extensions: &'a Arc<ExtensionRegistry>,
     pub(super) cancel: &'a CancellationToken,
     pub(super) manager: &'a mut SessionManager,
@@ -319,7 +320,20 @@ pub(super) fn rejected(ctx: &RunCtx<'_>, what: &str) -> Flow {
 pub(super) async fn dispatch_running(cmd: Command, ctx: &mut RunCtx<'_>) -> Flow {
     match cmd {
         Command::Interrupt => ctx.cancel.cancel(),
-        Command::Model { arg } => ctx.pending_switch.push_back(arg),
+        Command::Model { arg } => {
+            if arg.is_empty() {
+                // 运行中同样可以浏览并选择模型；切换排队到本轮结束后生效。
+                open_model_selector(
+                    ctx.choices,
+                    ctx.model,
+                    "",
+                    "Model switch applies after this turn.",
+                    ctx.sockets.model_ui,
+                );
+            } else {
+                ctx.pending_switch.push_back(arg);
+            }
+        }
         Command::ModelSelect { spec } => ctx.pending_switch.push_back(spec),
         Command::Resume | Command::ResumePreview { .. } | Command::ResumeSelect { .. } => {
             return rejected(ctx, "resume");

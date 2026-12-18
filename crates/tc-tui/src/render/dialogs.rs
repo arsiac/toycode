@@ -75,39 +75,47 @@ pub(super) fn draw_tune_selector(frame: &mut Frame, view: &mut ViewState) {
     );
 }
 
-/// 绘制覆盖式模型选择器，样式与会话抽屉一致。
-pub(super) fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
+/// 在底部输入区绘制模型选择器，样式与会话抽屉一致。
+pub(super) fn draw_model_selector(frame: &mut Frame, view: &mut ViewState, area: Rect) {
     let Some(selector) = view.model_selector.as_mut() else {
         return;
     };
-    let area = frame.area();
-    let width = area.width.saturating_sub(6).clamp(24, 80);
-    let height = area
-        .height
-        .saturating_sub(4)
-        .clamp(10, 24)
-        .min(area.height)
-        .max(1);
-    let rect = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    // 与 pi 一致：上下各一条横线，无左右边框。标题嵌在顶线左侧。
+    let rule_style = Style::default().fg(FOCUS_BORDER);
+    let title = " Select model ";
+    let title_width = display_width(title);
+    let rule_width = area.width as usize;
+    let top = if rule_width > title_width + 1 {
+        format!("─{title}{}", "─".repeat(rule_width - title_width - 1))
+    } else {
+        "─".repeat(rule_width)
     };
-    frame.render_widget(Clear, rect);
+    let rule = Rect {
+        x: area.x,
+        width: area.width,
+        height: 1,
+        ..area
+    };
     frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(" Select model ")
-            .border_style(Style::default().fg(FOCUS_BORDER)),
-        rect,
+        Paragraph::new(Line::from(Span::styled(top, rule_style))),
+        rule,
+    );
+    let bottom = Rect {
+        y: area.y + area.height - 1,
+        ..rule
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled("─".repeat(rule_width), rule_style))),
+        bottom,
     );
     let inner = Rect {
-        x: rect.x + 1,
-        y: rect.y + 1,
-        width: rect.width.saturating_sub(2),
-        height: rect.height.saturating_sub(2),
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(2),
     };
     let width = inner.width as usize;
     // 状态文案按显示宽度折行，避免超长原因被 Paragraph 截断。
@@ -121,11 +129,12 @@ pub(super) fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
     // 把帮助行固定在弹窗最后一行，内容区独立占用剩余高度。
     let dock = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     let content = dock[0];
-    // 内容区预留搜索、留白、间距、空行、计数与状态行，每个候选项占两行。
-    let visible =
-        selector.filtered.len().min(MAX_MODEL_VISIBLE).min(
-            (content.height as usize).saturating_sub(4 + status_lines.len() + status_margin) / 2,
-        );
+    // 内容区预留搜索、留白、间距、空行、计数与状态行，每个候选项占一行。
+    let visible = selector
+        .filtered
+        .len()
+        .min(MAX_MODEL_VISIBLE)
+        .min((content.height as usize).saturating_sub(4 + status_lines.len() + status_margin));
     if visible > 0 {
         if selector.selected < selector.offset {
             selector.offset = selector.selected;
@@ -150,29 +159,42 @@ pub(super) fn draw_model_selector(frame: &mut Frame, view: &mut ViewState) {
     for index in selector.offset..selector.offset + visible {
         let choice = &selector.choices[selector.filtered[index]];
         let selected = index == selector.selected;
-        let cursor = if selected { "▌" } else { " " };
-        let marker = if choice.current {
-            " ✓ current"
-        } else if choice.default {
-            " · default"
-        } else {
-            ""
-        };
-        let id = truncate_display_width(&choice.id, width.saturating_sub(marker.len() + 2));
-        let first = format!("{cursor} {id}{marker}");
-        // 有展示名称时只显示名称，否则回退到 provider 配置键。
+        let cursor = if selected { ">" } else { " " };
+        let check = if choice.current { "* " } else { "  " };
         let provider = choice.provider_name.as_deref().unwrap_or(&choice.provider);
-        let second = truncate_display_width(&format!("  {provider}"), width);
-        let style = if selected {
+        let model_style = if selected {
             Style::default()
                 .fg(PICKER_SELECTED_FG)
                 .bg(PICKER_SELECTED_BG)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
         };
-        lines.push(fill_line(&first, style, width));
-        lines.push(fill_line(&second, style, width));
+        let provider_style = if selected {
+            Style::default()
+                .fg(Color::Rgb(120, 150, 130))
+                .bg(PICKER_SELECTED_BG)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        // 预留光标与勾选后，剩余宽度优先留给模型名，provider 放不下时截断。
+        let prefix = format!("{cursor} {check}");
+        let reserved = display_width(&prefix);
+        let provider_room = width.saturating_sub(reserved + 4).max(1);
+        let provider = truncate_display_width(&format!(" [{provider}]"), provider_room);
+        let model_room = width
+            .saturating_sub(reserved + display_width(&provider))
+            .max(1);
+        let id = truncate_display_width(&choice.id, model_room);
+        let used = reserved + display_width(&id) + display_width(&provider);
+        lines.push(Line::from(vec![
+            Span::styled(prefix, model_style),
+            Span::styled(id, model_style),
+            Span::styled(provider, provider_style),
+            Span::styled(" ".repeat(width.saturating_sub(used)), model_style),
+        ]));
     }
     if selector.filtered.is_empty() {
         lines.push(Line::from(Span::styled("  No matching models", muted)));

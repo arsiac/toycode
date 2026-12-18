@@ -20,7 +20,10 @@ pub(crate) fn model_arg(command: &str) -> Option<&str> {
 }
 
 /// 把目录转换为 TUI 选择器候选。
-fn model_infos(choices: &[tc_config::ModelChoice], current: &Model) -> Vec<ModelChoiceInfo> {
+pub(crate) fn model_infos(
+    choices: &[tc_config::ModelChoice],
+    current: &Model,
+) -> Vec<ModelChoiceInfo> {
     choices
         .iter()
         .map(|choice| ModelChoiceInfo {
@@ -34,7 +37,7 @@ fn model_infos(choices: &[tc_config::ModelChoice], current: &Model) -> Vec<Model
 }
 
 /// 打开（或刷新）TUI 覆盖式模型选择器。
-fn open_model_selector(
+pub(crate) fn open_model_selector(
     choices: &[tc_config::ModelChoice],
     model: &Model,
     search: &str,
@@ -95,9 +98,11 @@ pub(crate) async fn apply_model_command(
     } else {
         None
     };
+    // 刷新成功时不提示，只有在失败/降级时把诊断显示在选择器顶部。
     let status = report
         .as_ref()
-        .map(|value| value.status.clone())
+        .filter(|report| !report.failures.is_empty())
+        .map(|report| report.status.clone())
         .unwrap_or_default();
     if arg.is_empty() {
         open_model_selector(ctx.choices, ctx.model, "", &status, ctx.model_ui_tx);

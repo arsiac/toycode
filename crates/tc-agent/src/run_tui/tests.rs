@@ -178,12 +178,21 @@ impl TestSenders {
 }
 
 fn test_senders() -> (TestSenders, mpsc::UnboundedReceiver<String>) {
+    let (senders, hint_rx, _) = test_senders_full();
+    (senders, hint_rx)
+}
+
+fn test_senders_full() -> (
+    TestSenders,
+    mpsc::UnboundedReceiver<String>,
+    mpsc::UnboundedReceiver<ModelUi>,
+) {
     let (events, _) = mpsc::unbounded_channel();
     let (status, _) = mpsc::unbounded_channel();
     let (notices, _) = mpsc::unbounded_channel();
     let (footer_info, _) = mpsc::unbounded_channel();
     let (model_info, _) = mpsc::unbounded_channel();
-    let (model_ui, _) = mpsc::unbounded_channel();
+    let (model_ui, model_ui_rx) = mpsc::unbounded_channel();
     let (session_ui, _) = mpsc::unbounded_channel();
     let (resume_ui, _) = mpsc::unbounded_channel();
     let (tune_ui, _) = mpsc::unbounded_channel();
@@ -204,6 +213,7 @@ fn test_senders() -> (TestSenders, mpsc::UnboundedReceiver<String>) {
             hints,
         },
         hint_rx,
+        model_ui_rx,
     )
 }
 
@@ -271,11 +281,13 @@ async fn running_rejects_resume_with_hint() {
     let model = Model::new("m", "fake");
     let extensions = Arc::new(ExtensionRegistry::new());
     let cancel = CancellationToken::new();
+    let mut choices = Vec::new();
     let mut pending_switch = VecDeque::new();
     let mut quitting = false;
     let mut run_ctx = RunCtx {
         provider: &provider,
         model: &model,
+        choices: &mut choices,
         extensions: &extensions,
         cancel: &cancel,
         manager: &mut manager,
@@ -312,11 +324,13 @@ async fn running_queues_model_switch() {
     let model = Model::new("m", "fake");
     let extensions = Arc::new(ExtensionRegistry::new());
     let cancel = CancellationToken::new();
+    let mut choices = Vec::new();
     let mut pending_switch = VecDeque::new();
     let mut quitting = false;
     let mut run_ctx = RunCtx {
         provider: &provider,
         model: &model,
+        choices: &mut choices,
         extensions: &extensions,
         cancel: &cancel,
         manager: &mut manager,
@@ -330,6 +344,59 @@ async fn running_queues_model_switch() {
     let flow = dispatch_running(parse_command("model gpt-x"), &mut run_ctx).await;
     assert_eq!(flow, Flow::Continue);
     assert_eq!(pending_switch.pop_front().unwrap(), "gpt-x");
+}
+
+#[tokio::test]
+async fn running_model_command_opens_selector() {
+    let (senders, _hint_rx, mut model_ui_rx) = test_senders_full();
+    let senders = senders.view();
+    let (compact_tx, compact_rx) = mpsc::unbounded_channel();
+    let mut compact = CompactState {
+        running: false,
+        rx: compact_rx,
+    };
+    let mut manager = SessionManager::in_memory();
+    let mut session = manager.create().unwrap();
+    let provider = LlmProvider::from(tc_ai::OpenAiProvider::new("http://localhost", "k"));
+    let model = Model::new("m", "fake");
+    let extensions = Arc::new(ExtensionRegistry::new());
+    let cancel = CancellationToken::new();
+    let mut choices = vec![
+        crate::model::testing::test_choice("fake", "m", Some("k")),
+        crate::model::testing::test_choice("fake", "other", Some("k")),
+    ];
+    let mut pending_switch = VecDeque::new();
+    let mut quitting = false;
+    let mut run_ctx = RunCtx {
+        provider: &provider,
+        model: &model,
+        choices: &mut choices,
+        extensions: &extensions,
+        cancel: &cancel,
+        manager: &mut manager,
+        session: &mut session,
+        pending_switch: &mut pending_switch,
+        compact: &mut compact,
+        compact_tx: &compact_tx,
+        sockets: senders,
+        quitting: &mut quitting,
+    };
+    let flow = dispatch_running(parse_command("model"), &mut run_ctx).await;
+    assert_eq!(flow, Flow::Continue);
+    assert!(pending_switch.is_empty());
+    match model_ui_rx.try_recv().unwrap() {
+        ModelUi::Open {
+            choices,
+            search,
+            status,
+        } => {
+            assert_eq!(choices.len(), 2);
+            assert_eq!(search, "");
+            assert!(status.contains("after this turn"));
+            assert!(choices.iter().any(|choice| choice.current));
+        }
+        ModelUi::Update { .. } => panic!("selector should open"),
+    }
 }
 
 #[test]
