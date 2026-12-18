@@ -876,7 +876,7 @@ fn push_and_selection_mutators_invalidate_history() {
 }
 
 #[test]
-fn live_elapsed_tool_detection_excludes_replayed_and_shell_tools() {
+fn live_elapsed_tool_detection_excludes_replayed_but_includes_shell_tools() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     assert!(!view.has_live_elapsed_tool());
@@ -906,8 +906,8 @@ fn live_elapsed_tool_detection_excludes_replayed_and_shell_tools() {
     };
     *name = "bash".into();
     assert!(
-        !view.has_live_elapsed_tool(),
-        "shell tools render no timing"
+        view.has_live_elapsed_tool(),
+        "shell tools render live status on card border"
     );
 }
 

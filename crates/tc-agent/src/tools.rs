@@ -14,12 +14,51 @@ use tokio_util::sync::CancellationToken;
 const MAX_OUTPUT_CHARS: usize = 20_000;
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
 
+/// 限制输出长度：优先按整行保留并说明截断行数，单行超长时按字符截断。
 fn bound(text: String) -> String {
-    if text.chars().count() <= MAX_OUTPUT_CHARS {
+    let total_chars = text.chars().count();
+    if total_chars <= MAX_OUTPUT_CHARS {
         return text;
     }
-    let kept: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
-    format!("{kept}\n... [truncated]")
+    let total_lines = text.lines().count();
+    let mut kept = String::new();
+    let mut used_chars = 0usize;
+    let mut kept_lines = 0usize;
+    for (index, line) in text.lines().enumerate() {
+        let line_chars = line.chars().count();
+        if index == 0 && line_chars > MAX_OUTPUT_CHARS {
+            kept.extend(line.chars().take(MAX_OUTPUT_CHARS));
+            kept_lines = 1;
+            break;
+        }
+        let separator = usize::from(index > 0);
+        if used_chars + separator + line_chars > MAX_OUTPUT_CHARS {
+            break;
+        }
+        if separator > 0 {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+        used_chars += separator + line_chars;
+        kept_lines += 1;
+    }
+    let truncated_lines = total_lines.saturating_sub(kept_lines);
+    if truncated_lines > 0 {
+        let unit = if truncated_lines == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        format!("{kept}\n... [truncated {truncated_lines} {unit}]")
+    } else {
+        let truncated_chars = total_chars - kept.chars().count();
+        let unit = if truncated_chars == 1 {
+            "char"
+        } else {
+            "chars"
+        };
+        format!("{kept}\n... [truncated {truncated_chars} {unit}]")
+    }
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(arguments: &Value) -> Result<T, ToolResult> {
@@ -947,5 +986,36 @@ mod tests {
         let result = run_shell("sh", &["-c"], &json!({"command": "sleep 5"}), cancel, "").await;
         assert!(result.is_error);
         assert!(result.content.contains("cancelled"));
+    }
+
+    #[test]
+    fn bound_truncation_reports_omitted_line_count() {
+        let total_lines = 3000;
+        let text = (0..total_lines)
+            .map(|index| format!("line {index:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bounded = bound(text);
+        let lines: Vec<&str> = bounded.lines().collect();
+        let notice = lines.last().expect("truncation notice");
+        assert!(notice.starts_with("... [truncated "), "notice: {notice}");
+        assert!(notice.ends_with(" lines]"), "notice: {notice}");
+        let omitted: usize = notice
+            .trim_start_matches("... [truncated ")
+            .trim_end_matches(" lines]")
+            .parse()
+            .expect("omitted line count");
+        let kept_lines = lines.len() - 1;
+        assert_eq!(kept_lines + omitted, total_lines);
+        assert!(bounded.chars().count() < 20_100);
+    }
+
+    #[test]
+    fn bound_single_long_line_reports_omitted_chars() {
+        let bounded = bound("a".repeat(MAX_OUTPUT_CHARS + 5));
+        assert!(
+            bounded.ends_with("... [truncated 5 chars]"),
+            "notice: {bounded}"
+        );
     }
 }

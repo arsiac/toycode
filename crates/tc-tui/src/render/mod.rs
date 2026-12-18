@@ -188,9 +188,6 @@ pub fn draw(frame: &mut Frame, view: &mut ViewState) {
             .scroll((0, 0)),
         history_area,
     );
-    if resume_area.is_none() && max_scroll > 0 {
-        draw_scrollbar(frame, history_area, visible, total_lines, offset);
-    }
     // 运行中指示器嵌在 editor 顶边框，状态行只保留瞬时提示，避免轮次重复。
     let status_text = if view.running {
         notice.unwrap_or_default()

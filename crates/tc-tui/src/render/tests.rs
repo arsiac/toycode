@@ -75,7 +75,7 @@ fn draw_hides_scrollbar_when_content_fits() {
 }
 
 #[test]
-fn draw_shows_scrollbar_and_writes_back_viewport() {
+fn draw_writes_back_viewport_without_scrollbar() {
     use ratatui::{Terminal, backend::TestBackend};
 
     let mut terminal = Terminal::new(TestBackend::new(20, 14)).unwrap();
@@ -85,14 +85,15 @@ fn draw_shows_scrollbar_and_writes_back_viewport() {
     }
     terminal.draw(|frame| draw(frame, &mut view)).unwrap();
     assert!(view.viewport.1 > 1);
+    assert!(view.history_max_scroll > 0);
 
     let buffer = terminal.backend().buffer();
     let last_col = buffer.area.width - 1;
     let bar: Vec<&str> = (0..buffer.area.height)
         .map(|y| buffer[(last_col, y)].symbol())
         .collect();
-    assert!(bar.contains(&"█"));
-    assert!(bar.contains(&"░"));
+    assert!(!bar.contains(&"█"));
+    assert!(!bar.contains(&"░"));
 }
 
 #[test]
@@ -308,7 +309,7 @@ fn assistant_text_has_left_indent() {
 }
 
 #[test]
-fn tool_output_has_full_width_background() {
+fn tool_output_has_full_width_block_background() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     view.entries.push(Entry::Tool {
@@ -333,13 +334,22 @@ fn tool_output_has_full_width_background() {
         .collect();
     assert_eq!(output_lines.len(), 2);
     for line in output_lines {
-        assert_eq!(Span::raw(&*line.spans[0].content).width(), 20);
-        assert!(line.spans[0].style.bg.is_some());
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(display_width(&text), 20);
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::Rgb(52, 45, 35)))
+        );
     }
 }
 
 #[test]
-fn message_blocks_have_vertical_padding() {
+fn user_and_tool_blocks_use_full_width_background() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     view.push_user("今天呢");
@@ -372,18 +382,27 @@ fn message_blocks_have_vertical_padding() {
         details: Value::Null,
     });
     let lines = build_lines(&view, 20);
-    let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-    let last: String = lines
-        .last()
-        .unwrap()
-        .spans
+    let padding = line_text(&lines[0]);
+    assert!(padding.trim().is_empty(), "tool block needs top padding");
+    assert!(
+        lines[0]
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(Color::Rgb(52, 45, 35)))
+    );
+    let header = lines
         .iter()
-        .map(|s| s.content.as_ref())
-        .collect();
-    assert!(first.trim().is_empty(), "tool block needs top padding");
-    assert!(last.trim().is_empty(), "tool block needs bottom padding");
-    assert!(lines[0].spans[0].style.bg.is_some());
-    assert!(lines.last().unwrap().spans[0].style.bg.is_some());
+        .map(line_text)
+        .find(|text| text.contains("bash"))
+        .expect("tool header should show name");
+    let last = line_text(lines.last().unwrap());
+    assert!(header.contains("bash"));
+    assert!(last.contains("100ms"), "tool footer should show status");
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.spans.iter().all(|span| span.style.bg.is_some()))
+    );
 }
 
 #[test]
@@ -414,7 +433,11 @@ fn wrapped_command_lines_have_full_width_background() {
         if text.contains('a') {
             filled += 1;
             assert_eq!(Span::raw(&text).width(), width, "not full width: {text:?}");
-            assert!(line.spans[0].style.bg.is_some());
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|span| span.style.bg == Some(Color::Rgb(52, 45, 35)))
+            );
         }
     }
     assert!(filled >= 2, "long command should wrap into several lines");
@@ -447,9 +470,20 @@ fn blocks_cover_full_width_including_last_column() {
         .find(|line| format!("{line:?}").contains("echo hi"))
         .expect("command line");
     for line in [user, command] {
-        assert_eq!(Span::raw(&*line.spans[0].content).width(), 60);
-        assert!(line.spans[0].style.bg.is_some());
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(display_width(&text), 60);
     }
+    assert!(user.spans.iter().all(|span| span.style.bg.is_some()));
+    assert!(
+        command
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(Color::Rgb(52, 45, 35)))
+    );
 }
 
 #[test]
@@ -524,12 +558,12 @@ fn user_message_is_full_width_background_block() {
         .expect("user message line");
     let span = &line.spans[0];
     assert_eq!(span.content.chars().count(), 20);
-    assert_eq!(span.style.bg, Some(Color::Rgb(35, 40, 50)));
+    assert_eq!(span.style.bg, Some(Color::Rgb(44, 50, 62)));
     assert_eq!(span.style.fg, Some(Color::Rgb(245, 245, 255)));
 }
 
 #[test]
-fn bash_command_renders_in_body_not_title() {
+fn bash_card_renders_name_and_command_on_block() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     view.entries.push(Entry::Tool {
@@ -550,60 +584,129 @@ fn bash_command_renders_in_body_not_title() {
         .map(|line| format!("{line:?}"))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!rendered.contains("bash"), "bash must not render a title");
-    assert!(!rendered.contains("Took"), "bash must not render timing");
+    assert!(rendered.contains("bash"), "tool name should be in header");
+    assert!(!rendered.contains('╭'), "tool card should have no border");
+    assert!(
+        !rendered.contains("Took"),
+        "timing should not use Took prefix"
+    );
+    assert!(
+        rendered.contains("100ms"),
+        "duration should sit on footer line"
+    );
+    let title = lines
+        .iter()
+        .find(|line| line_text(line).contains("bash"))
+        .expect("tool header");
+    let bash = title
+        .spans
+        .iter()
+        .find(|span| span.content == "bash")
+        .expect("tool name span");
+    assert_eq!(bash.style.fg, Some(Color::Rgb(0xE5, 0xA0, 0x3C)));
     let command = lines
         .iter()
         .find(|line| format!("{line:?}").contains("echo hello"))
         .expect("command line");
-    assert_eq!(command.spans[0].style.fg, Some(Color::Cyan));
+    let cmd = command
+        .spans
+        .iter()
+        .find(|span| span.content.contains("echo hello"))
+        .expect("command span");
+    assert_eq!(cmd.style.fg, Some(Color::Rgb(0xD8, 0xE2, 0xEC)));
 }
 
 #[test]
-fn tool_titles_follow_builtin_formats() {
-    let read = tool_title(
+fn tool_summaries_follow_builtin_formats() {
+    let render = |name: &str, arguments: Value| {
+        let mut view = ViewState::new("/work", true);
+        view.entries.clear();
+        view.entries.push(Entry::Tool {
+            id: "t1".to_owned(),
+            name: name.to_owned(),
+            arguments,
+            output: String::new(),
+            is_error: true,
+            finished: true,
+            started_at: None,
+            duration_ms: None,
+            expanded: false,
+            details: Value::Null,
+        });
+        build_lines(&view, 80)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let read = render(
         "read",
-        &serde_json::json!({"path": "a.rs", "offset": 1, "limit": 3}),
+        serde_json::json!({"path": "a.rs", "offset": 1, "limit": 3}),
     );
-    assert_eq!(read, "read a.rs:1-3");
-    let bash = tool_title(
+    assert!(read.contains("a.rs:1-3"), "read summary: {read}");
+    let bash = render(
         "bash",
-        &serde_json::json!({"command": "cargo test", "timeout": 30}),
+        serde_json::json!({"command": "cargo test", "timeout": 30}),
     );
-    assert_eq!(bash, "$ cargo test (timeout 30s)");
-    let powershell = tool_title(
+    assert!(
+        bash.contains("$ cargo test (timeout 30s)"),
+        "bash summary: {bash}"
+    );
+    let powershell = render(
         "powershell",
-        &serde_json::json!({"command": "Get-ChildItem"}),
+        serde_json::json!({"command": "Get-ChildItem"}),
     );
-    assert_eq!(powershell, "$ Get-ChildItem");
+    assert!(
+        powershell.contains("$ Get-ChildItem"),
+        "powershell summary: {powershell}"
+    );
 }
 
 #[test]
-fn tool_preview_reports_hidden_lines() {
+fn running_tool_previews_output_and_reports_hidden_lines() {
     use tc_core::{AgentEvent, ToolResult};
 
     let mut view = ViewState::new("/work", true);
+    view.entries.clear();
     view.apply_event(AgentEvent::ToolExecutionStart {
         id: "t1".into(),
         name: "read".into(),
-        arguments: Value::Null,
+        arguments: serde_json::json!({ "path": "a.rs" }),
     });
     let output = (0..15)
         .map(|index| format!("line {index}"))
         .collect::<Vec<_>>()
         .join("\n");
+    view.apply_event(AgentEvent::ToolExecutionUpdate {
+        id: "t1".into(),
+        name: "read".into(),
+        output: output.clone(),
+    });
+    let running = build_lines(&view, 80)
+        .iter()
+        .map(|line| format!("{line:?}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(running.contains("more lines"));
+    assert!(running.contains("running"));
+    assert!(running.contains("a.rs"));
+
     view.apply_event(AgentEvent::ToolExecutionEnd {
         id: "t1".into(),
         name: "read".into(),
         result: ToolResult::ok(output),
     });
-    let text = build_lines(&view, 80)
+    let finished = build_lines(&view, 80);
+    assert!(finished.len() > 1, "completed tool keeps its card");
+    let title = finished
         .iter()
-        .map(|line| format!("{line:?}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("more lines"));
-    assert!(text.contains("Took"));
+        .map(line_text)
+        .find(|text| text.contains("read"))
+        .expect("read header");
+    assert!(!title.contains('╭'), "tool card should have no border");
+    let bottom = line_text(finished.last().unwrap());
+    assert!(bottom.contains("ms"), "bottom status: {bottom}");
+    assert!(!bottom.contains("running"));
 }
 
 #[test]
@@ -1497,10 +1600,30 @@ fn edit_details_diff_renders_after_output() {
     let joined: String = lines.iter().map(|line| format!("{line:?}")).collect();
     assert!(joined.contains("-one"), "diff removed line should render");
     assert!(joined.contains("+two"), "diff added line should render");
+    let removed = lines
+        .iter()
+        .find(|line| line_text(line).contains("-one"))
+        .expect("removed diff line");
+    let removed_span = removed
+        .spans
+        .iter()
+        .find(|span| span.content.contains("-one"))
+        .expect("removed diff span");
+    assert_eq!(removed_span.style.fg, Some(Color::Rgb(0xB0, 0x6A, 0x62)));
+    let added = lines
+        .iter()
+        .find(|line| line_text(line).contains("+two"))
+        .expect("added diff line");
+    let added_span = added
+        .spans
+        .iter()
+        .find(|span| span.content.contains("+two"))
+        .expect("added diff span");
+    assert_eq!(added_span.style.fg, Some(Color::Rgb(0x8F, 0xD4, 0x6A)));
 }
 
 #[test]
-fn edit_details_diff_folds_when_not_expanded() {
+fn edit_details_diff_renders_in_completed_card() {
     let mut view = ViewState::new("/work", true);
     view.entries.clear();
     let mut diff = String::from("@@ -1 +1 @@\n");
@@ -1520,11 +1643,11 @@ fn edit_details_diff_folds_when_not_expanded() {
         details: serde_json::json!({ "diff": diff }),
     });
     let lines = build_lines(&view, 40);
-    let joined: String = lines.iter().map(|line| format!("{line:?}")).collect();
-    assert!(
-        joined.contains("more diff lines"),
-        "long diff should fold with hint"
-    );
+    assert!(lines.len() > 1, "completed edit keeps its card");
+    let joined: String = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("edit") && joined.contains("a.txt"));
+    assert!(joined.contains("1 hunk"));
+    assert!(joined.contains("-l0"), "completed card shows diff body");
 }
 
 #[test]
@@ -1546,4 +1669,341 @@ fn tool_details_without_diff_key_renders_nothing() {
     let lines = build_lines(&view, 40);
     let joined: String = lines.iter().map(|line| format!("{line:?}")).collect();
     assert!(!joined.contains("@@"), "null details must not render diff");
+}
+
+#[test]
+fn completed_successful_tool_keeps_colored_card() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "bash".to_owned(),
+        arguments: serde_json::json!({ "command": "cargo clippy" }),
+        output: "clean".to_owned(),
+        is_error: false,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(400),
+        expanded: false,
+        details: Value::Null,
+    });
+    let lines = build_lines(&view, 60);
+    assert!(lines.len() > 1, "completed successful tool keeps its card");
+    assert!(line_text(&lines[0]).trim().is_empty(), "top padding line");
+    let header = lines
+        .iter()
+        .find(|line| line_text(line).contains("bash"))
+        .expect("tool header");
+    let title = line_text(header);
+    assert!(title.contains("bash"));
+    assert!(!title.contains('╭'));
+    let bash = header
+        .spans
+        .iter()
+        .find(|span| span.content == "bash")
+        .expect("bash name span");
+    assert_eq!(bash.style.fg, Some(Color::Rgb(0xE5, 0xA0, 0x3C)));
+    assert!(bash.style.add_modifier.contains(Modifier::BOLD));
+    let body = lines
+        .iter()
+        .find(|line| line_text(line).contains("$ cargo clippy"))
+        .expect("command body line");
+    let summary = body
+        .spans
+        .iter()
+        .find(|span| span.content.contains("$ cargo clippy"))
+        .expect("summary span");
+    assert_eq!(summary.style.fg, Some(Color::Rgb(0xD8, 0xE2, 0xEC)));
+    let bottom = line_text(lines.last().unwrap());
+    assert!(bottom.contains("400ms"), "bottom status: {bottom}");
+    for line in &lines {
+        let text = line_text(line);
+        assert_eq!(display_width(&text), 60);
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::Rgb(52, 45, 35)))
+        );
+    }
+}
+
+#[test]
+fn failed_tool_renders_red_background_card() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "bash".to_owned(),
+        arguments: serde_json::json!({ "command": "cargo test" }),
+        output: "error: 3 tests failed\nexit 101".to_owned(),
+        is_error: true,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(1200),
+        expanded: false,
+        details: Value::Null,
+    });
+    let lines = build_lines(&view, 60);
+    assert!(lines.len() > 1, "failed tool keeps card block");
+    let title = lines
+        .iter()
+        .map(line_text)
+        .find(|text| text.contains("bash"))
+        .expect("tool header");
+    assert!(title.contains("bash"));
+    let bottom = line_text(lines.last().unwrap());
+    assert!(bottom.contains("error · 1.2s"), "bottom: {bottom}");
+    for line in &lines {
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::Rgb(58, 34, 36)))
+        );
+    }
+    let error_line = lines
+        .iter()
+        .find(|line| line_text(line).contains("3 tests failed"))
+        .expect("error output line");
+    let error_span = error_line
+        .spans
+        .iter()
+        .find(|span| span.content.contains("3 tests failed"))
+        .expect("error output span");
+    assert_eq!(error_span.style.fg, Some(Color::Rgb(0xF0, 0x73, 0x6A)));
+}
+
+#[test]
+fn failed_error_message_wraps_within_block() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "write".to_owned(),
+        arguments: serde_json::json!({ "path": "/tmp/x.html", "content": "a" }),
+        output: "write failed: No such file or directory".to_owned(),
+        is_error: true,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(5),
+        expanded: false,
+        details: Value::Null,
+    });
+    let width = 30;
+    let lines = build_lines(&view, width);
+    assert!(
+        lines.len() >= 5,
+        "error message should wrap into several lines"
+    );
+    for line in &lines {
+        assert_eq!(display_width(&line_text(line)), width);
+    }
+    let error_lines: Vec<String> = lines
+        .iter()
+        .map(line_text)
+        .filter(|text| text.contains("write failed") || text.contains("directory"))
+        .collect();
+    assert!(
+        error_lines.len() >= 2,
+        "error should split across wrapped rows: {error_lines:?}"
+    );
+}
+
+#[test]
+fn failed_tool_card_uses_error_accent_and_keeps_tool_color() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "bash".to_owned(),
+        arguments: serde_json::json!({ "command": "cargo test" }),
+        output: "error: 3 tests failed\nexit 101".to_owned(),
+        is_error: true,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(1200),
+        expanded: true,
+        details: Value::Null,
+    });
+    let lines = build_lines(&view, 50);
+    let header = lines
+        .iter()
+        .find(|line| line_text(line).contains("bash"))
+        .expect("tool header");
+    let title = line_text(header);
+    assert!(title.contains("bash"));
+    assert!(!title.contains('╭'));
+    let bash = header
+        .spans
+        .iter()
+        .find(|span| span.content == "bash")
+        .expect("bash name span");
+    assert_eq!(bash.style.fg, Some(Color::Rgb(0xE5, 0xA0, 0x3C)));
+    let bottom = lines.last().unwrap();
+    let status = bottom
+        .spans
+        .iter()
+        .find(|span| span.content.contains("error · 1.2s"))
+        .expect("error status span");
+    assert_eq!(status.style.fg, Some(Color::Rgb(0xF0, 0x73, 0x6A)));
+    let error_line = lines
+        .iter()
+        .find(|line| line_text(line).contains("3 tests failed"))
+        .expect("error output line");
+    let error_span = error_line
+        .spans
+        .iter()
+        .find(|span| span.content.contains("3 tests failed"))
+        .expect("error output span");
+    assert_eq!(error_span.style.fg, Some(Color::Rgb(0xF0, 0x73, 0x6A)));
+    for line in lines
+        .iter()
+        .filter(|line| line_text(line).contains("error"))
+    {
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::Rgb(58, 34, 36)))
+        );
+    }
+}
+
+#[test]
+fn write_preview_lists_first_lines_and_remaining_count() {
+    let content = (0..12)
+        .map(|index| format!("content-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "write".to_owned(),
+        arguments: serde_json::json!({ "path": "style.css", "content": content }),
+        output: "wrote 118 bytes to style.css".to_owned(),
+        is_error: false,
+        finished: true,
+        started_at: None,
+        duration_ms: Some(8),
+        expanded: false,
+        details: Value::Null,
+    });
+    let lines = build_lines(&view, 60);
+    let joined = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("+12 lines"));
+    for index in 0..5 {
+        assert!(
+            joined.contains(&format!("content-{index}")),
+            "preview should show first lines: {joined}"
+        );
+    }
+    assert!(
+        !joined.contains("content-5"),
+        "preview should hide later lines"
+    );
+    assert!(
+        joined.contains("... (7 more lines, Ctrl+E to expand)"),
+        "preview should report hidden count: {joined}"
+    );
+    for line in &lines {
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::Rgb(34, 50, 41)))
+        );
+    }
+
+    let Entry::Tool { expanded, .. } = &mut view.entries[0] else {
+        panic!("tool entry expected");
+    };
+    *expanded = true;
+    let expanded_joined = build_lines(&view, 60)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded_joined.contains("content-11"));
+    assert!(!expanded_joined.contains("more lines"));
+}
+
+#[test]
+fn tool_renderers_dispatch_colors_by_name() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    let cases = [
+        ("bash", Color::Rgb(0xE5, 0xA0, 0x3C), Color::Rgb(52, 45, 35)),
+        ("read", Color::Rgb(0x56, 0xC8, 0xD8), Color::Rgb(30, 48, 56)),
+        (
+            "write",
+            Color::Rgb(0x8F, 0xD4, 0x6A),
+            Color::Rgb(34, 50, 41),
+        ),
+        ("edit", Color::Rgb(0xC7, 0x92, 0xE8), Color::Rgb(45, 39, 55)),
+        (
+            "custom",
+            Color::Rgb(0x85, 0x95, 0xA5),
+            Color::Rgb(35, 40, 50),
+        ),
+    ];
+    for (name, color, background) in cases {
+        view.entries.clear();
+        view.entries.push(Entry::Tool {
+            id: "t1".to_owned(),
+            name: name.to_owned(),
+            arguments: serde_json::json!({ "path": "a.txt" }),
+            output: String::new(),
+            is_error: false,
+            finished: true,
+            started_at: None,
+            duration_ms: Some(5),
+            expanded: false,
+            details: Value::Null,
+        });
+        let lines = build_lines(&view, 80);
+        let name_span = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content == name)
+            .unwrap_or_else(|| panic!("tool {name} name span missing"));
+        assert_eq!(
+            name_span.style.fg,
+            Some(color),
+            "tool {name} should use its own accent color"
+        );
+        assert!(
+            lines.iter().all(|line| line
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(background))),
+            "tool {name} should use its own subtle background"
+        );
+    }
+}
+
+#[test]
+fn card_lines_fit_narrow_width() {
+    let mut view = ViewState::new("/work", true);
+    view.entries.clear();
+    view.entries.push(Entry::Tool {
+        id: "t1".to_owned(),
+        name: "read".to_owned(),
+        arguments: serde_json::json!({ "path": "src/a/very/long/path.rs" }),
+        output: "line".to_owned(),
+        is_error: false,
+        finished: false,
+        started_at: None,
+        duration_ms: None,
+        expanded: false,
+        details: Value::Null,
+    });
+    for width in [8usize, 12, 20] {
+        let lines = build_lines(&view, width);
+        for line in lines {
+            let text = line_text(&line);
+            assert_eq!(
+                display_width(&text),
+                width,
+                "card line must fit width {width}: {text:?}"
+            );
+        }
+    }
 }

@@ -13,43 +13,6 @@ pub(crate) struct HistoryCache {
     pub(crate) lines: Vec<Line<'static>>,
 }
 
-/// 在 transcript 最右一列绘制滚动条。
-pub(super) fn draw_scrollbar(
-    frame: &mut Frame,
-    area: Rect,
-    visible: usize,
-    total: usize,
-    offset: usize,
-) {
-    let height = area.height as usize;
-    if height == 0 || total <= visible {
-        return;
-    }
-    let thumb = (visible * visible / total).max(1).min(height);
-    let max_offset = total - visible;
-    let pos = offset * (height - thumb) / max_offset;
-    let lines: Vec<Line<'static>> = (0..height)
-        .map(|y| {
-            let in_thumb = y >= pos && y < pos + thumb;
-            let (symbol, color) = if in_thumb {
-                ("█", Color::Cyan)
-            } else {
-                ("░", Color::DarkGray)
-            };
-            Line::from(Span::styled(symbol, Style::default().fg(color)))
-        })
-        .collect();
-    frame.render_widget(
-        Paragraph::new(lines),
-        Rect {
-            x: area.right().saturating_sub(1),
-            y: area.y,
-            width: 1,
-            height: area.height,
-        },
-    );
-}
-
 pub(super) fn build_entry_lines(view: &ViewState, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let entries = view.preview_entries.as_deref().unwrap_or(&view.entries);
@@ -59,7 +22,7 @@ pub(super) fn build_entry_lines(view: &ViewState, width: usize) -> Vec<Line<'sta
             Entry::User(text) => {
                 let style = Style::default()
                     .fg(Color::Rgb(245, 245, 255))
-                    .bg(Color::Rgb(35, 40, 50));
+                    .bg(Color::Rgb(44, 50, 62));
                 block.push(fill_line("", style, width));
                 for part in text.lines() {
                     push_filled(&mut block, &format!(" {part} "), style, width);
@@ -123,90 +86,18 @@ pub(super) fn build_entry_lines(view: &ViewState, width: usize) -> Vec<Line<'sta
                 details,
                 ..
             } => {
-                let (fg, bg) = if !*finished {
-                    (Color::Yellow, Color::Rgb(60, 55, 25))
-                } else if *is_error {
-                    (Color::Red, Color::Rgb(70, 30, 30))
-                } else {
-                    (Color::Green, Color::Rgb(25, 60, 35))
+                let tool = ToolData {
+                    name,
+                    arguments,
+                    output,
+                    is_error: *is_error,
+                    finished: *finished,
+                    started_at: *started_at,
+                    duration_ms: *duration_ms,
+                    expanded: *expanded,
+                    details,
                 };
-                let header_style = Style::default().fg(fg).bg(bg);
-                let output_style = Style::default().fg(Color::White).bg(bg);
-                block.push(fill_line("", header_style, width));
-                if name == "bash" || name == "powershell" {
-                    let command = tool_title(name, arguments);
-                    if !command.is_empty() {
-                        push_filled(
-                            &mut block,
-                            &format!("  {command}"),
-                            Style::default().fg(Color::Cyan).bg(bg),
-                            width,
-                        );
-                    }
-                } else {
-                    let status = if !*finished {
-                        "…"
-                    } else if *is_error {
-                        "✗"
-                    } else {
-                        "✓"
-                    };
-                    let caret = if *expanded { "▾" } else { "▸" };
-                    let timing = tool_timing(*finished, *started_at, *duration_ms);
-                    let title =
-                        format!("{caret} {}{} {status}", tool_title(name, arguments), timing);
-                    push_filled(&mut block, &title, header_style, width);
-                    block.push(fill_line("", header_style, width));
-                }
-                let output_lines: Vec<&str> = output.lines().collect();
-                let shell = name == "bash" || name == "powershell";
-                let limit = if shell { 5 } else { 10 };
-                let hidden = output_lines.len().saturating_sub(limit);
-                let shown: &[&str] = if *expanded {
-                    &output_lines
-                } else if shell && hidden > 0 {
-                    &output_lines[hidden..]
-                } else {
-                    &output_lines[..output_lines.len().min(limit)]
-                };
-                for part in shown {
-                    push_filled(&mut block, &format!("  {part}"), output_style, width);
-                }
-                // edit 工具的 diff 预览：仅渲染带 diff 键的非空 details，受折叠上限约束。
-                if name != "bash"
-                    && name != "powershell"
-                    && let Some(diff) = details.get("diff").and_then(Value::as_str)
-                    && !diff.is_empty()
-                {
-                    let diff_lines: Vec<&str> = diff.lines().collect();
-                    let diff_limit = 10;
-                    let diff_hidden = diff_lines.len().saturating_sub(diff_limit);
-                    let diff_shown: &[&str] = if *expanded {
-                        &diff_lines
-                    } else {
-                        &diff_lines[..diff_lines.len().min(diff_limit)]
-                    };
-                    for part in diff_shown {
-                        push_filled(&mut block, &format!("  {part}"), output_style, width);
-                    }
-                    if !*expanded && diff_hidden > 0 {
-                        push_filled(
-                            &mut block,
-                            &format!("  ... {diff_hidden} more diff lines (expand to view)"),
-                            output_style,
-                            width,
-                        );
-                    }
-                }
-                if !*expanded && hidden > 0 {
-                    push_filled(
-                        &mut block,
-                        &format!("  ... ({hidden} more lines, Ctrl+E to expand)"),
-                        output_style,
-                        width,
-                    );
-                }
-                block.push(fill_line("", header_style, width));
+                block.extend(render_tool(&tool, width));
             }
         }
         if block.is_empty() {

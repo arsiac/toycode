@@ -278,9 +278,8 @@ impl ViewState {
                 Entry::Tool {
                     finished: false,
                     started_at: Some(_),
-                    name,
                     ..
-                } if name != "bash" && name != "powershell"
+                }
             )
         })
     }
